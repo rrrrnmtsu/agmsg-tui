@@ -1,3 +1,4 @@
+mod audit_screen;
 mod composer;
 mod main_screen;
 
@@ -6,11 +7,15 @@ use ratatui::Frame;
 use crate::app::{App, Screen};
 
 pub fn render(frame: &mut Frame<'_>, app: &App) {
+    if app.screen == Screen::Audit {
+        audit_screen::render(frame, app);
+        return;
+    }
     main_screen::render(frame, app);
     match app.screen {
         Screen::Composer => composer::render(frame, app),
         Screen::Help => main_screen::render_help(frame),
-        Screen::Main => {}
+        Screen::Main | Screen::Audit => {}
     }
 }
 

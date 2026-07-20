@@ -12,12 +12,19 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::{CrosstermBackend, TestBackend};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 
 use agmsg_tui::app::{App, AppAction};
+use agmsg_tui::audit::AuditRunner;
 use agmsg_tui::config::{Cli, Paths};
 use agmsg_tui::exec::ScriptRunner;
 use agmsg_tui::poll::LivePoller;
 use agmsg_tui::ui;
+
+/// S-1 audit dashboard の自動リフレッシュ間隔 (要件書 §4.2 S-1)。
+const AUDIT_AUTO_REFRESH: Duration = Duration::from_secs(60);
+type AuditResult = std::result::Result<agmsg_tui::audit::AuditReport, String>;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -63,6 +70,10 @@ async fn run_tui(
     let mut poller = LivePoller::new(last_seen_id);
     let mut needs_draw = true;
 
+    let mut audit_interval = interval_at(Instant::now() + AUDIT_AUTO_REFRESH, AUDIT_AUTO_REFRESH);
+    audit_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let (audit_tx, mut audit_rx) = unbounded_channel::<AuditResult>();
+
     loop {
         if needs_draw {
             terminal.draw(|frame| ui::render(frame, app))?;
@@ -76,7 +87,7 @@ async fn run_tui(
                     if matches!(action, AppAction::Quit) {
                         return Ok(());
                     }
-                    execute_action(app, &scripts, action).await;
+                    execute_action(app, &scripts, &audit_tx, action).await;
                     needs_draw = true;
                 }
                 Event::Resize(_, _) => needs_draw = true,
@@ -100,10 +111,34 @@ async fn run_tui(
                 needs_draw = true;
             }
         }
+
+        // 60s自動リフレッシュ。手動リフレッシュ中(loading=true)は二重起動しない。
+        if timeout(Duration::from_millis(1), audit_interval.tick())
+            .await
+            .is_ok()
+            && !app.audit.loading
+        {
+            spawn_audit_refresh(app, audit_tx.clone());
+            needs_draw = true;
+        }
+
+        if let Ok(result) = audit_rx.try_recv() {
+            app.complete_audit(result);
+            needs_draw = true;
+        }
     }
 }
 
-async fn execute_action(app: &mut App, scripts: &ScriptRunner, action: AppAction) {
+/// Phase 1 の Send/MarkRecipient/MarkTeam は従来どおり呼び出し側でawaitする
+/// (send.sh/inbox.sh は数百ms以内に返る想定で、Phase1の設計を変更しない)。
+/// RefreshAudit だけは agmsg-audit が最大5秒かかり得るため tokio::spawn + channel に逃がし、
+/// メインループ (キー入力/live tail) をブロックしない。
+async fn execute_action(
+    app: &mut App,
+    scripts: &ScriptRunner,
+    audit_tx: &UnboundedSender<AuditResult>,
+    action: AppAction,
+) {
     match action {
         AppAction::None | AppAction::Quit => {}
         AppAction::Send(request) => match scripts
@@ -137,7 +172,17 @@ async fn execute_action(app: &mut App, scripts: &ScriptRunner, action: AppAction
                 Err(error) => app.set_error(&error),
             }
         }
+        AppAction::RefreshAudit => spawn_audit_refresh(app, audit_tx.clone()),
     }
+}
+
+fn spawn_audit_refresh(app: &mut App, tx: UnboundedSender<AuditResult>) {
+    app.audit.loading = true;
+    let runner = AuditRunner::new();
+    tokio::spawn(async move {
+        let result = runner.run().await.map_err(|error| error.to_string());
+        let _ = tx.send(result);
+    });
 }
 
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {

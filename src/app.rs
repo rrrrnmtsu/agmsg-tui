@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::audit::AuditReport;
 use crate::config::Paths;
 use crate::db::{Database, MemberSummary, Message, TeamSummary};
 use crate::exec::CommandResult;
@@ -22,6 +23,16 @@ pub enum Screen {
     Main,
     Composer,
     Help,
+    Audit,
+}
+
+/// S-1 audit dashboard の非同期取得状態。
+/// report は前回成功分を保持したまま次のロードに入る (画面が空白に戻らないように)。
+#[derive(Clone, Debug, Default)]
+pub struct AuditState {
+    pub report: Option<AuditReport>,
+    pub loading: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -112,6 +123,8 @@ pub enum AppAction {
         team: String,
         recipients: Vec<String>,
     },
+    /// `~/bin/agmsg-audit --json` の非同期実行を main.rs に依頼する。
+    RefreshAudit,
 }
 
 pub struct App {
@@ -130,6 +143,7 @@ pub struct App {
     pub status: StatusLine,
     pub has_more_history: bool,
     pub expanded_messages: HashSet<i64>,
+    pub audit: AuditState,
 }
 
 impl App {
@@ -157,6 +171,7 @@ impl App {
             },
             has_more_history: false,
             expanded_messages: HashSet::new(),
+            audit: AuditState::default(),
         };
         app.reload_selected_team()?;
         Ok(app)
@@ -198,6 +213,30 @@ impl App {
                 Ok(AppAction::None)
             }
             Screen::Main => self.handle_main_key(key),
+            Screen::Audit => Ok(self.handle_audit_key(key)),
+        }
+    }
+
+    /// `~/bin/agmsg-audit --json` の完了を main.rs から受け取り、画面状態へ反映する。
+    /// 失敗時も直前の report は保持する (要件書 §4.2 S-1: 手動/自動再取得の失敗で画面が空にならない)。
+    pub fn complete_audit(&mut self, result: Result<AuditReport, String>) {
+        self.audit.loading = false;
+        match result {
+            Ok(report) => {
+                self.status = StatusLine {
+                    text: format!("audit updated: {}/100", report.score),
+                    is_error: false,
+                };
+                self.audit.report = Some(report);
+                self.audit.error = None;
+            }
+            Err(message) => {
+                self.audit.error = Some(message.clone());
+                self.status = StatusLine {
+                    text: message,
+                    is_error: true,
+                };
+            }
         }
     }
 
@@ -288,6 +327,9 @@ impl App {
     }
 
     fn handle_main_key(&mut self, key: KeyEvent) -> Result<AppAction> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('a') {
+            return Ok(self.enter_audit_screen());
+        }
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return Ok(AppAction::Quit),
             KeyCode::Tab => self.focus = self.focus_next(),
@@ -369,6 +411,39 @@ impl App {
             _ => {}
         }
         Ok(AppAction::None)
+    }
+
+    /// Ctrl+A: Main → Audit へ切替。まだ一度もロードしていなければ即時取得を依頼する。
+    fn enter_audit_screen(&mut self) -> AppAction {
+        self.screen = Screen::Audit;
+        self.request_audit_refresh()
+    }
+
+    fn handle_audit_key(&mut self, key: KeyEvent) -> AppAction {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('a') {
+            self.screen = Screen::Main;
+            return AppAction::None;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.screen = Screen::Main;
+                AppAction::None
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => self.request_audit_refresh(),
+            _ => AppAction::None,
+        }
+    }
+
+    fn request_audit_refresh(&mut self) -> AppAction {
+        if self.audit.loading {
+            return AppAction::None;
+        }
+        self.audit.loading = true;
+        self.status = StatusLine {
+            text: "loading audit...".to_owned(),
+            is_error: false,
+        };
+        AppAction::RefreshAudit
     }
 
     fn focus_next(&self) -> Focus {

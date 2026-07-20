@@ -150,7 +150,7 @@ fn render_room(frame: &mut Frame<'_>, app: &App, area: Rect) {
         lines.push(Line::from("No messages."));
     }
     let footer = Line::from(vec![
-        Span::raw("  [c:compose] [r:read] [R:read-all] "),
+        Span::raw("  [c:compose] [r:read] [R:read-all] [Ctrl-A:audit] "),
         Span::styled("[?:help]", Style::default().fg(Color::DarkGray)),
     ]);
     lines.push(footer);
@@ -169,7 +169,8 @@ pub fn render_help(frame: &mut Frame<'_>) {
         Line::from("j/k: move or scroll    g/G: first/latest"),
         Line::from("Tab/Shift-Tab: focus   Enter: open/expand"),
         Line::from("c: compose             r/R: read/read-all"),
-        Line::from("q/Esc: quit             ?: close help"),
+        Line::from("Ctrl-A: audit dashboard q/Esc: quit"),
+        Line::from("?: close help"),
         Line::from(""),
         Line::from("Composer: Tab=from, Shift-Tab=to, Ctrl-S=send"),
         Line::from("Ctrl-A/E/W and arrows edit the body."),
