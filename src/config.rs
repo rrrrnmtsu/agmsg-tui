@@ -19,6 +19,14 @@ pub struct Cli {
     #[arg(long)]
     pub scripts_dir: Option<PathBuf>,
 
+    /// agmsg-audit のパス
+    #[arg(long)]
+    pub audit_script: Option<PathBuf>,
+
+    /// Markdown report の保存先
+    #[arg(long)]
+    pub report_dir: Option<PathBuf>,
+
     /// 実DBを読み取り専用で検査し、team数を出力して終了する
     #[arg(long)]
     pub diagnose: bool,
@@ -33,6 +41,8 @@ pub struct Paths {
     pub db: PathBuf,
     pub teams_dir: PathBuf,
     pub scripts_dir: PathBuf,
+    pub audit_script: PathBuf,
+    pub report_dir: PathBuf,
 }
 
 impl Paths {
@@ -58,6 +68,16 @@ impl Paths {
                 .clone()
                 .or_else(|| env::var_os("AGMSG_SCRIPTS_DIR").map(PathBuf::from))
                 .unwrap_or_else(|| skill_dir.join("scripts")),
+            audit_script: cli
+                .audit_script
+                .clone()
+                .or_else(|| env::var_os("AGMSG_AUDIT").map(PathBuf::from))
+                .unwrap_or_else(|| home.join("bin/agmsg-audit")),
+            report_dir: cli
+                .report_dir
+                .clone()
+                .or_else(|| env::var_os("AGMSG_REPORT_DIR").map(PathBuf::from))
+                .unwrap_or_else(|| home.join("tmp")),
         })
     }
 }

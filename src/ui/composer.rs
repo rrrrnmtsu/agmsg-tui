@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use crate::app::App;
+use crate::app::{App, BODY_BLOCK_BYTES, BODY_WARN_BYTES, BodySizeLevel};
 
 use super::main_screen::centered_rect;
 
@@ -66,15 +66,21 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
             .wrap(Wrap { trim: false }),
         rows[3],
     );
+    let (size_color, hint) = match composer.body_size_level() {
+        BodySizeLevel::Normal => (Color::Green, "Ctrl-S: send".to_owned()),
+        BodySizeLevel::Warning => (Color::Yellow, "warn: share a file path".to_owned()),
+        BodySizeLevel::Blocked => (
+            Color::Red,
+            format!("BLOCK >{BODY_BLOCK_BYTES}B: share a file path"),
+        ),
+    };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
-                "Ctrl-S: send",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
+                format!("[{}/{}B]", composer.body_bytes(), BODY_WARN_BYTES),
+                Style::default().fg(size_color).add_modifier(Modifier::BOLD),
             ),
-            Span::raw("  Esc: cancel"),
+            Span::raw(format!("  {hint}  Esc: cancel")),
         ])),
         rows[4],
     );

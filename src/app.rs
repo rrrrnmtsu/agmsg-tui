@@ -1,15 +1,21 @@
 use std::collections::HashSet;
+use std::fs;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::audit::AuditReport;
+use crate::audit::{AuditReport, build_markdown, parse_audit_stdout, report_stamp};
 use crate::config::Paths;
-use crate::db::{Database, MemberSummary, Message, TeamSummary};
+use crate::db::{
+    ANALYTICS_WINDOW_DAYS, Database, MemberSummary, Message, PairMatrix, STALE_UNREAD_DAYS,
+    StaleUnread, TeamSummary, ZombieIdentity,
+};
 use crate::exec::CommandResult;
 
 const HISTORY_PAGE_SIZE: usize = 200;
 const FOLDED_BODY_BYTES: usize = 2_048;
+pub const BODY_WARN_BYTES: usize = 2_048;
+pub const BODY_BLOCK_BYTES: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -22,17 +28,8 @@ pub enum Focus {
 pub enum Screen {
     Main,
     Composer,
-    Help,
     Audit,
-}
-
-/// S-1 audit dashboard の非同期取得状態。
-/// report は前回成功分を保持したまま次のロードに入る (画面が空白に戻らないように)。
-#[derive(Clone, Debug, Default)]
-pub struct AuditState {
-    pub report: Option<AuditReport>,
-    pub loading: bool,
-    pub error: Option<String>,
+    Help,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -50,6 +47,13 @@ pub struct ComposerState {
     pub cursor: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodySizeLevel {
+    Normal,
+    Warning,
+    Blocked,
+}
+
 impl ComposerState {
     pub fn from_agent(&self) -> Option<&str> {
         self.roster.get(self.from_index).map(String::as_str)
@@ -57,6 +61,20 @@ impl ComposerState {
 
     pub fn to_agent(&self) -> Option<&str> {
         self.roster.get(self.to_index).map(String::as_str)
+    }
+
+    pub fn body_bytes(&self) -> usize {
+        self.body.len()
+    }
+
+    pub fn body_size_level(&self) -> BodySizeLevel {
+        if self.body_bytes() <= BODY_WARN_BYTES {
+            BodySizeLevel::Normal
+        } else if self.body_bytes() <= BODY_BLOCK_BYTES {
+            BodySizeLevel::Warning
+        } else {
+            BodySizeLevel::Blocked
+        }
     }
 
     fn insert_char(&mut self, character: char) {
@@ -123,8 +141,14 @@ pub enum AppAction {
         team: String,
         recipients: Vec<String>,
     },
-    /// `~/bin/agmsg-audit --json` の非同期実行を main.rs に依頼する。
     RefreshAudit,
+    ExportReport,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AuditSelection<'a> {
+    Zombie(&'a ZombieIdentity),
+    Stale(&'a StaleUnread),
 }
 
 pub struct App {
@@ -143,7 +167,14 @@ pub struct App {
     pub status: StatusLine,
     pub has_more_history: bool,
     pub expanded_messages: HashSet<i64>,
-    pub audit: AuditState,
+    pub audit_report: Option<AuditReport>,
+    pub audit_loading: bool,
+    pub pair_matrices: Vec<PairMatrix>,
+    pub zombies: Vec<ZombieIdentity>,
+    pub stale_unreads: Vec<StaleUnread>,
+    pub audit_team_index: usize,
+    pub audit_selected: usize,
+    pub audit_detail: Option<String>,
 }
 
 impl App {
@@ -171,7 +202,14 @@ impl App {
             },
             has_more_history: false,
             expanded_messages: HashSet::new(),
-            audit: AuditState::default(),
+            audit_report: None,
+            audit_loading: false,
+            pair_matrices: Vec::new(),
+            zombies: Vec::new(),
+            stale_unreads: Vec::new(),
+            audit_team_index: 0,
+            audit_selected: 0,
+            audit_detail: None,
         };
         app.reload_selected_team()?;
         Ok(app)
@@ -212,31 +250,8 @@ impl App {
                 }
                 Ok(AppAction::None)
             }
+            Screen::Audit => self.handle_audit_key(key),
             Screen::Main => self.handle_main_key(key),
-            Screen::Audit => Ok(self.handle_audit_key(key)),
-        }
-    }
-
-    /// `~/bin/agmsg-audit --json` の完了を main.rs から受け取り、画面状態へ反映する。
-    /// 失敗時も直前の report は保持する (要件書 §4.2 S-1: 手動/自動再取得の失敗で画面が空にならない)。
-    pub fn complete_audit(&mut self, result: Result<AuditReport, String>) {
-        self.audit.loading = false;
-        match result {
-            Ok(report) => {
-                self.status = StatusLine {
-                    text: format!("audit updated: {}/100", report.score),
-                    is_error: false,
-                };
-                self.audit.report = Some(report);
-                self.audit.error = None;
-            }
-            Err(message) => {
-                self.audit.error = Some(message.clone());
-                self.status = StatusLine {
-                    text: message,
-                    is_error: true,
-                };
-            }
         }
     }
 
@@ -301,6 +316,9 @@ impl App {
     pub fn complete_mark_read(&mut self, result: &CommandResult, label: &str) -> Result<()> {
         self.refresh_team_summaries()?;
         self.reload_selected_team()?;
+        if self.screen == Screen::Audit {
+            self.refresh_audit_analytics()?;
+        }
         if result.success {
             self.status = StatusLine {
                 text: format!("marked read: {label}"),
@@ -319,6 +337,104 @@ impl App {
         Ok(())
     }
 
+    pub fn complete_audit(&mut self, result: &CommandResult) -> Result<()> {
+        self.audit_loading = false;
+        if !result.success {
+            self.status = StatusLine {
+                text: if result.stderr.is_empty() {
+                    format!("agmsg-audit failed (exit {:?})", result.exit_code)
+                } else {
+                    result.stderr.clone()
+                },
+                is_error: true,
+            };
+            return Ok(());
+        }
+        self.audit_report = Some(parse_audit_stdout(&result.stdout)?);
+        self.refresh_audit_analytics()?;
+        self.audit_detail = None;
+        self.status = StatusLine {
+            text: if result.stderr.is_empty() {
+                "audit refreshed".to_owned()
+            } else {
+                format!("audit refreshed; warning: {}", result.stderr)
+            },
+            is_error: false,
+        };
+        Ok(())
+    }
+
+    pub fn complete_audit_error(&mut self, message: String) {
+        self.audit_loading = false;
+        self.status = StatusLine {
+            text: message,
+            is_error: true,
+        };
+    }
+
+    pub fn request_audit_refresh(&mut self) -> AppAction {
+        if self.audit_loading {
+            return AppAction::None;
+        }
+        self.audit_loading = true;
+        self.status = StatusLine {
+            text: "loading audit...".to_owned(),
+            is_error: false,
+        };
+        AppAction::RefreshAudit
+    }
+
+    pub fn export_audit_report(&mut self) -> Result<()> {
+        let report = self
+            .audit_report
+            .as_ref()
+            .context("audit未取得です。Rでrefreshしてください")?;
+        let stamp = report_stamp(&report.ts)?;
+        let path = self
+            .paths
+            .report_dir
+            .join(format!("agmsg-report-{stamp}.md"));
+        fs::create_dir_all(&self.paths.report_dir).with_context(|| {
+            format!(
+                "reportディレクトリを作成できません: {}",
+                self.paths.report_dir.display()
+            )
+        })?;
+        let markdown = build_markdown(
+            report,
+            &self.pair_matrices,
+            &self.zombies,
+            &self.stale_unreads,
+        );
+        fs::write(&path, markdown)
+            .with_context(|| format!("reportを書き込めません: {}", path.display()))?;
+        self.status = StatusLine {
+            text: format!("exported: {}", path.display()),
+            is_error: false,
+        };
+        Ok(())
+    }
+
+    pub fn current_pair_matrix(&self) -> Option<&PairMatrix> {
+        self.pair_matrices.get(self.audit_team_index)
+    }
+
+    pub fn audit_item_count(&self) -> usize {
+        self.zombies.len() + self.stale_unreads.len()
+    }
+
+    pub fn selected_audit_item(&self) -> Option<AuditSelection<'_>> {
+        if self.audit_selected < self.zombies.len() {
+            return self
+                .zombies
+                .get(self.audit_selected)
+                .map(AuditSelection::Zombie);
+        }
+        self.stale_unreads
+            .get(self.audit_selected.saturating_sub(self.zombies.len()))
+            .map(AuditSelection::Stale)
+    }
+
     pub fn set_error(&mut self, error: &anyhow::Error) {
         self.status = StatusLine {
             text: error.to_string(),
@@ -328,7 +444,7 @@ impl App {
 
     fn handle_main_key(&mut self, key: KeyEvent) -> Result<AppAction> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('a') {
-            return Ok(self.enter_audit_screen());
+            return self.open_audit();
         }
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return Ok(AppAction::Quit),
@@ -342,6 +458,7 @@ impl App {
             KeyCode::Char('c') => self.open_composer()?,
             KeyCode::Char('r') => return self.mark_selected_action(),
             KeyCode::Char('R') => return self.mark_team_action(),
+            KeyCode::Char('a') => return self.open_audit(),
             KeyCode::Char('?') => self.screen = Screen::Help,
             _ => {}
         }
@@ -372,6 +489,17 @@ impl App {
                     if composer.body.trim().is_empty() {
                         self.status = StatusLine {
                             text: "body is empty".to_owned(),
+                            is_error: true,
+                        };
+                        return Ok(AppAction::None);
+                    }
+                    if composer.body_size_level() == BodySizeLevel::Blocked {
+                        self.status = StatusLine {
+                            text: format!(
+                                "body {}B exceeds {}B; share a file path instead",
+                                composer.body_bytes(),
+                                BODY_BLOCK_BYTES
+                            ),
                             is_error: true,
                         };
                         return Ok(AppAction::None);
@@ -413,41 +541,126 @@ impl App {
         Ok(AppAction::None)
     }
 
-    /// Ctrl+A: Main → Audit へ切替。まだ一度もロードしていなければ即時取得を依頼する。
-    fn enter_audit_screen(&mut self) -> AppAction {
-        self.screen = Screen::Audit;
-        if self.audit.report.is_none() {
-            self.request_audit_refresh()
-        } else {
-            AppAction::None
+    fn handle_audit_key(&mut self, key: KeyEvent) -> Result<AppAction> {
+        if self.audit_detail.is_some()
+            && matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q'))
+        {
+            self.audit_detail = None;
+            return Ok(AppAction::None);
         }
-    }
-
-    fn handle_audit_key(&mut self, key: KeyEvent) -> AppAction {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('a') {
             self.screen = Screen::Main;
-            return AppAction::None;
+            return Ok(AppAction::None);
         }
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.screen = Screen::Main;
-                AppAction::None
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Tab => self.screen = Screen::Main,
+            KeyCode::Char('l') | KeyCode::Right => {
+                if !self.pair_matrices.is_empty() {
+                    self.audit_team_index = (self.audit_team_index + 1) % self.pair_matrices.len();
+                }
             }
-            KeyCode::Char('R') => self.request_audit_refresh(),
-            _ => AppAction::None,
+            KeyCode::Char('h') | KeyCode::Left => {
+                if !self.pair_matrices.is_empty() {
+                    self.audit_team_index = if self.audit_team_index == 0 {
+                        self.pair_matrices.len() - 1
+                    } else {
+                        self.audit_team_index - 1
+                    };
+                }
+            }
+            KeyCode::Char('R') | KeyCode::Char('a') => {
+                return Ok(self.request_audit_refresh());
+            }
+            KeyCode::Char('E') => return Ok(AppAction::ExportReport),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.audit_selected =
+                    (self.audit_selected + 1).min(self.audit_item_count().saturating_sub(1));
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.audit_selected = self.audit_selected.saturating_sub(1);
+            }
+            KeyCode::Char('D') => self.show_reset_command(),
+            KeyCode::Char('M') => return self.mark_stale_action(),
+            KeyCode::Enter => self.show_audit_detail(),
+            _ => {}
+        }
+        Ok(AppAction::None)
+    }
+
+    fn open_audit(&mut self) -> Result<AppAction> {
+        self.screen = Screen::Audit;
+        if self.audit_report.is_none() {
+            Ok(self.request_audit_refresh())
+        } else {
+            Ok(AppAction::None)
         }
     }
 
-    fn request_audit_refresh(&mut self) -> AppAction {
-        if self.audit.loading {
-            return AppAction::None;
-        }
-        self.audit.loading = true;
+    fn refresh_audit_analytics(&mut self) -> Result<()> {
+        self.pair_matrices = self.database.pair_matrices(ANALYTICS_WINDOW_DAYS)?;
+        self.zombies = self
+            .database
+            .zombie_identities(&self.paths.teams_dir, ANALYTICS_WINDOW_DAYS)?;
+        self.stale_unreads = self.database.stale_unreads(STALE_UNREAD_DAYS)?;
+        self.audit_team_index = self
+            .audit_team_index
+            .min(self.pair_matrices.len().saturating_sub(1));
+        self.audit_selected = self
+            .audit_selected
+            .min(self.audit_item_count().saturating_sub(1));
+        Ok(())
+    }
+
+    fn show_reset_command(&mut self) {
+        let command = match self.selected_audit_item() {
+            Some(AuditSelection::Zombie(zombie)) => {
+                let agent_type = zombie.agent.split('-').next().unwrap_or(&zombie.agent);
+                Some(format!(
+                    "AGMSG_RESOLVE_PROJECT=0 ~/.agents/skills/agmsg/scripts/reset.sh {} {} {}",
+                    zombie.team, agent_type, zombie.agent
+                ))
+            }
+            _ => None,
+        };
         self.status = StatusLine {
-            text: "loading audit...".to_owned(),
+            text: command.unwrap_or_else(|| "D is available for zombie identities".to_owned()),
             is_error: false,
         };
-        AppAction::RefreshAudit
+    }
+
+    fn mark_stale_action(&mut self) -> Result<AppAction> {
+        match self.selected_audit_item() {
+            Some(AuditSelection::Stale(stale)) => Ok(AppAction::MarkRecipient {
+                team: stale.team.clone(),
+                recipient: stale.to_agent.clone(),
+            }),
+            _ => {
+                self.status = StatusLine {
+                    text: "M is available for stale unread messages".to_owned(),
+                    is_error: false,
+                };
+                Ok(AppAction::None)
+            }
+        }
+    }
+
+    fn show_audit_detail(&mut self) {
+        self.audit_detail = match self.selected_audit_item() {
+            Some(AuditSelection::Zombie(zombie)) => Some(format!(
+                "Zombie identity\n\nteam: {}\nagent: {}\nreason: no traffic in {} days\n\nD shows a reset.sh command; it is never executed by this TUI.",
+                zombie.team, zombie.agent, ANALYTICS_WINDOW_DAYS
+            )),
+            Some(AuditSelection::Stale(stale)) => Some(format!(
+                "Stale unread #{}\n\nteam: {}\nfrom: {}\nto: {}\ncreated: {}\n\n{}\n\nM delegates read marking to inbox.sh.",
+                stale.id,
+                stale.team,
+                stale.from_agent,
+                stale.to_agent,
+                stale.created_at,
+                stale.body
+            )),
+            None => None,
+        };
     }
 
     fn focus_next(&self) -> Focus {
@@ -657,5 +870,102 @@ fn next_index(current: usize, length: usize) -> usize {
         0
     } else {
         (current + 1) % length
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use rusqlite::Connection;
+    use tempfile::TempDir;
+
+    use super::{App, AppAction, BodySizeLevel, ComposerState, Screen};
+    use crate::config::Paths;
+
+    fn fixture_app() -> (TempDir, App) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = temp.path().join("messages.db");
+        Connection::open(&db)
+            .expect("db")
+            .execute_batch(
+                "CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    team TEXT NOT NULL,
+                    from_agent TEXT NOT NULL,
+                    to_agent TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    read_at TEXT
+                );",
+            )
+            .expect("schema");
+        let teams_dir = temp.path().join("teams");
+        fs::create_dir_all(teams_dir.join("ops")).expect("team dir");
+        fs::write(
+            teams_dir.join("ops/config.json"),
+            r#"{"agents":{"claude-main":{},"codex-worker":{}}}"#,
+        )
+        .expect("config");
+        let app = App::load(Paths {
+            db,
+            teams_dir,
+            scripts_dir: temp.path().join("scripts"),
+            audit_script: temp.path().join("agmsg-audit"),
+            report_dir: temp.path().join("reports"),
+        })
+        .expect("app");
+        (temp, app)
+    }
+
+    #[test]
+    fn composer_preflight_uses_utf8_bytes_and_boundary_levels() {
+        let mut composer = ComposerState {
+            roster: Vec::new(),
+            from_index: 0,
+            to_index: 0,
+            body: "a".repeat(2_048),
+            cursor: 0,
+        };
+        assert_eq!(composer.body_size_level(), BodySizeLevel::Normal);
+        composer.body.push('あ');
+        assert_eq!(composer.body_bytes(), 2_051);
+        assert_eq!(composer.body_size_level(), BodySizeLevel::Warning);
+        composer.body = "a".repeat(4_097);
+        assert_eq!(composer.body_size_level(), BodySizeLevel::Blocked);
+    }
+
+    #[test]
+    fn composer_blocks_send_above_hard_limit() {
+        let (_temp, mut app) = fixture_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+            .expect("compose");
+        app.composer.as_mut().expect("composer").body = "a".repeat(4_097);
+        let action = app
+            .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .expect("send");
+        assert!(matches!(action, AppAction::None));
+        assert_eq!(app.screen, Screen::Composer);
+        assert!(app.status.is_error);
+    }
+
+    #[test]
+    fn audit_navigation_requests_once_and_tab_returns_main() {
+        let (_temp, mut app) = fixture_app();
+        let action = app
+            .handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL))
+            .expect("audit");
+        assert!(matches!(action, AppAction::RefreshAudit));
+        assert_eq!(app.screen, Screen::Audit);
+        assert!(app.audit_loading);
+        let duplicate = app
+            .handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE))
+            .expect("duplicate refresh");
+        assert!(matches!(duplicate, AppAction::None));
+        app.complete_audit_error("failed".to_owned());
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .expect("back");
+        assert_eq!(app.screen, Screen::Main);
     }
 }
