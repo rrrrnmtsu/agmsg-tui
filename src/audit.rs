@@ -81,7 +81,13 @@ impl AuditRunner {
 
         let output = timeout(self.timeout, child.wait_with_output())
             .await
-            .with_context(|| format!("{} が{}秒以内に終了しませんでした", self.binary, self.timeout.as_secs()))??;
+            .with_context(|| {
+                format!(
+                    "{} が{}秒以内に終了しませんでした",
+                    self.binary,
+                    self.timeout.as_secs()
+                )
+            })??;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -127,7 +133,10 @@ mod tests {
         assert_eq!(report.total_msg, 739);
         assert_eq!(report.axes.len(), 10);
         assert_eq!(report.axes["team_naming"].score, 10);
-        assert_eq!(report.axes["unread_hygiene"].note, "13 stale unread — dead identity?");
+        assert_eq!(
+            report.axes["unread_hygiene"].note,
+            "13 stale unread — dead identity?"
+        );
     }
 
     #[test]

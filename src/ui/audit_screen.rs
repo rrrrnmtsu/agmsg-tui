@@ -20,12 +20,19 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
 
     render_header(frame, app, chunks[0]);
 
-    match app.audit.report.as_ref() {
-        Some(report) => {
-            render_axes(frame, report, chunks[1]);
+    if app.audit.loading {
+        render_placeholder(frame, app, chunks[1]);
+        if let Some(report) = app.audit.report.as_ref() {
             render_meta(frame, report, chunks[2]);
         }
-        None => render_placeholder(frame, app, chunks[1]),
+    } else {
+        match app.audit.report.as_ref() {
+            Some(report) => {
+                render_axes(frame, report, chunks[1]);
+                render_meta(frame, report, chunks[2]);
+            }
+            None => render_placeholder(frame, app, chunks[1]),
+        }
     }
 
     render_status(frame, app, chunks[3]);
@@ -100,7 +107,7 @@ fn render_axes(frame: &mut Frame<'_>, report: &AuditReport, area: Rect) {
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Length(20),
-                Constraint::Length(32),
+                Constraint::Length(30),
                 Constraint::Length(7),
                 Constraint::Min(10),
             ])
@@ -143,12 +150,14 @@ fn render_meta(frame: &mut Frame<'_>, report: &AuditReport, area: Rect) {
         )),
         Line::from(format!(
             "burst_days: {}   asymmetric_pairs: {}   zombies: {}   stale_run_files: {}",
-            report.burst_days, report.asymmetric_pairs, report.zombie_identities, report.stale_run_files
+            report.burst_days,
+            report.asymmetric_pairs,
+            report.zombie_identities,
+            report.stale_run_files
         )),
     ];
     frame.render_widget(
-        Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title(" meta ")),
+        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" meta ")),
         area,
     );
 }

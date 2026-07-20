@@ -416,7 +416,11 @@ impl App {
     /// Ctrl+A: Main → Audit へ切替。まだ一度もロードしていなければ即時取得を依頼する。
     fn enter_audit_screen(&mut self) -> AppAction {
         self.screen = Screen::Audit;
-        self.request_audit_refresh()
+        if self.audit.report.is_none() {
+            self.request_audit_refresh()
+        } else {
+            AppAction::None
+        }
     }
 
     fn handle_audit_key(&mut self, key: KeyEvent) -> AppAction {
@@ -429,7 +433,7 @@ impl App {
                 self.screen = Screen::Main;
                 AppAction::None
             }
-            KeyCode::Char('r') | KeyCode::Char('R') => self.request_audit_refresh(),
+            KeyCode::Char('R') => self.request_audit_refresh(),
             _ => AppAction::None,
         }
     }
