@@ -1,5 +1,32 @@
 # Error log
 
+## 2026-07-20: Phase 7 snapshot assertion patchのcontext不一致
+
+- Command: `apply_patch`でT1 assertionを更新。
+- Error: rustfmt前の複数行配列と想定した1行contextが一致せずhunkを適用できなかった。
+- Fix: `nl -ba`で実行番号を確認し、実際の複数行contextへ最小patchを再適用。
+
+## 2026-07-20: Phase 7 stats列snapshotの空白期待不一致
+
+- Command: `cargo test agents_snapshot_contains_two_teams_and_three_identities_at_80_by_24`
+- Error: `s  1/r  0` を期待したが、右寄せ後のrecv末尾paddingは画面文字列上で `r0  ` だった。
+- Cause: 可視数字ではなくtrailing spaceを含む文字列をassertしていた。
+- Fix: fixtureをsent=123/recv=456へ設定し、80x24で`s123/r456`が欠けず表示されることを直接検証。
+
+## 2026-07-20: Phase 7 全team表示への変更時の括弧漏れ
+
+- Command: `rustfmt --edition 2024 src/ui/agents.rs` / 絞り込み`cargo test`
+- Error: `items.push` の追加漏れでclosing delimiter error。併せて`cargo test`へ複数filterを渡し引数エラー。
+- Cause: selected team限定Listから全team flatten Listへの手動変換ミス。
+- Fix: `items.push(ListItem::new(...))`へ修正し、テストfilterは単一substringで実行。
+
+## 2026-07-20: Phase 7 Agents 80x24 snapshotでidentity名が省略
+
+- Command: `cargo test`
+- Error: `agents_snapshot_contains_two_teams_and_three_identities_at_80_by_24` で `opencode-review` が見つからない。
+- Cause: name列を13文字固定にし、project列より先にidentity名を省略していた。
+- Fix: name列を16文字へ拡張し、仕様どおりproject列を優先して短縮するよう修正。
+
 ## 2026-07-20: Phase 6 PTY clipboard確認でpbcopyがexit 1
 
 - Command: release binaryをPTY起動し、Roomで`y`を入力。

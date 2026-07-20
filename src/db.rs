@@ -101,6 +101,24 @@ pub struct AgentRegistration {
     pub project: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentIdentitySummary {
+    pub team: String,
+    pub name: String,
+    pub agent_type: String,
+    pub project: String,
+    pub last_seen_at: Option<String>,
+    pub sent_30d: usize,
+    pub received_30d: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentTeamSummary {
+    pub name: String,
+    pub identities: Vec<AgentIdentitySummary>,
+    pub broken_config: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Database {
     path: PathBuf,
@@ -252,6 +270,142 @@ impl Database {
             usize::try_from(sent).unwrap_or_default(),
             usize::try_from(received).unwrap_or_default(),
         ))
+    }
+
+    /// Agents画面用の遅延読込。configはteam単位で隔離し、1件の破損で全体を止めない。
+    /// 複数registrationはreset対象を一意にするため行へ展開する。
+    pub fn agent_inventory(&self, teams_dir: &Path) -> Result<Vec<AgentTeamSummary>> {
+        if !teams_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+
+        let mut team_names = fs::read_dir(teams_dir)
+            .with_context(|| format!("teamディレクトリを読めません: {}", teams_dir.display()))?
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                entry
+                    .file_type()
+                    .ok()
+                    .filter(|file_type| file_type.is_dir())
+                    .and_then(|_| entry.file_name().to_str().map(str::to_owned))
+            })
+            .collect::<Vec<_>>();
+        team_names.sort();
+
+        let connection = self.connect()?;
+        let mut stats = connection.prepare(
+            "SELECT MAX(created_at),
+                    COALESCE(SUM(CASE
+                        WHEN from_agent = ?2
+                         AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 days')
+                        THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE
+                        WHEN to_agent = ?2
+                         AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 days')
+                        THEN 1 ELSE 0 END), 0)
+             FROM messages
+             WHERE team = ?1 AND (from_agent = ?2 OR to_agent = ?2)",
+        )?;
+
+        let mut teams = Vec::with_capacity(team_names.len());
+        for team in team_names {
+            let config_path = teams_dir.join(&team).join("config.json");
+            let parsed = fs::read_to_string(&config_path)
+                .with_context(|| format!("configを読めません: {}", config_path.display()))
+                .and_then(|content| {
+                    serde_json::from_str::<Value>(&content)
+                        .with_context(|| format!("config JSONが不正です: {}", config_path.display()))
+                });
+            let value = match parsed {
+                Ok(value) => value,
+                Err(error) => {
+                    teams.push(AgentTeamSummary {
+                        name: team,
+                        identities: Vec::new(),
+                        broken_config: Some(error.to_string()),
+                    });
+                    continue;
+                }
+            };
+            let Some(agents) = value.get("agents").and_then(Value::as_object) else {
+                teams.push(AgentTeamSummary {
+                    name: team,
+                    identities: Vec::new(),
+                    broken_config: Some("config.json: agents object is missing".to_owned()),
+                });
+                continue;
+            };
+
+            let mut agent_names = agents.keys().cloned().collect::<Vec<_>>();
+            agent_names.sort();
+            let mut identities = Vec::new();
+            for name in agent_names {
+                let (last_seen_at, sent, received): (Option<String>, i64, i64) = stats
+                    .query_row(params![team, name], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })?;
+                let sent_30d = usize::try_from(sent).unwrap_or_default();
+                let received_30d = usize::try_from(received).unwrap_or_default();
+                let entry = &agents[&name];
+                let mut registrations = entry
+                    .get("registrations")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|registration| AgentRegistration {
+                        agent_type: registration
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-")
+                            .to_owned(),
+                        project: registration
+                            .get("project")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-")
+                            .to_owned(),
+                    })
+                    .collect::<Vec<_>>();
+                if registrations.is_empty()
+                    && (entry.get("type").is_some() || entry.get("project").is_some())
+                {
+                    registrations.push(AgentRegistration {
+                        agent_type: entry
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-")
+                            .to_owned(),
+                        project: entry
+                            .get("project")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-")
+                            .to_owned(),
+                    });
+                }
+                if registrations.is_empty() {
+                    registrations.push(AgentRegistration {
+                        agent_type: "-".to_owned(),
+                        project: "-".to_owned(),
+                    });
+                }
+                identities.extend(registrations.into_iter().map(|registration| {
+                    AgentIdentitySummary {
+                        team: team.clone(),
+                        name: name.clone(),
+                        agent_type: registration.agent_type,
+                        project: registration.project,
+                        last_seen_at: last_seen_at.clone(),
+                        sent_30d,
+                        received_30d,
+                    }
+                }));
+            }
+            teams.push(AgentTeamSummary {
+                name: team,
+                identities,
+                broken_config: None,
+            });
+        }
+        Ok(teams)
     }
 
     pub fn member_summaries(&self, teams_dir: &Path, team: &str) -> Result<Vec<MemberSummary>> {

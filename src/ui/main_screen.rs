@@ -23,6 +23,8 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
 
     let status_style = if app.status.is_error {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    } else if app.status.text.starts_with('⚠') {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(Color::DarkGray)
     };
@@ -303,6 +305,7 @@ pub fn render_help(frame: &mut Frame<'_>) {
         Line::from("y         yank full body"),
         Line::from("X         fold / unfold"),
         Line::from("a/Ctrl-A  audit"),
+        Line::from("A         agents"),
         Line::from("?         help"),
         Line::from("q         quit immediately"),
         Line::from("Esc       clear / close only"),

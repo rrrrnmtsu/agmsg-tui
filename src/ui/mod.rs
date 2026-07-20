@@ -1,4 +1,5 @@
 mod audit;
+mod agents;
 mod composer;
 mod main_screen;
 
@@ -101,12 +102,17 @@ pub fn resize_pct_from_column(area: Rect, column: u16) -> u16 {
 pub fn render(frame: &mut Frame<'_>, app: &App) {
     match app.screen {
         Screen::Audit => audit::render(frame, app),
+        Screen::Agents => agents::render(frame, app),
         Screen::Composer => {
             main_screen::render(frame, app);
             composer::render(frame, app);
         }
         Screen::Help => {
-            main_screen::render(frame, app);
+            if app.help_return_screen == Screen::Agents {
+                agents::render(frame, app);
+            } else {
+                main_screen::render(frame, app);
+            }
             main_screen::render_help(frame);
         }
         Screen::Main => {
@@ -124,13 +130,57 @@ mod tests {
         Terminal,
         backend::{Backend, TestBackend},
     };
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use rusqlite::Connection;
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
 
     use super::render;
     use crate::app::{App, Screen};
     use crate::config::Paths;
     use crate::exec::CommandResult;
+
+    fn agents_fixture() -> (TempDir, App) {
+        let temp = tempdir().expect("tempdir");
+        let db_path = temp.path().join("messages.db");
+        Connection::open(&db_path)
+            .expect("fixture db")
+            .execute_batch(
+                "CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    team TEXT NOT NULL,
+                    from_agent TEXT NOT NULL,
+                    to_agent TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    read_at TEXT
+                );
+                INSERT INTO messages (team, from_agent, to_agent, body, created_at)
+                VALUES ('ops-hub', 'claude-main', 'codex-worker', 'hello', '2999-01-01T00:00:00Z');",
+            )
+            .expect("schema");
+        let teams_dir = temp.path().join("teams");
+        fs::create_dir_all(teams_dir.join("ops-hub")).expect("ops team");
+        fs::create_dir_all(teams_dir.join("sakura-project")).expect("sakura team");
+        fs::write(
+            teams_dir.join("ops-hub/config.json"),
+            r#"{"name":"ops-hub","agents":{"claude-main":{"registrations":[{"type":"claude-code","project":"/Users/remma/dev/ops-hub"}]},"codex-worker":{"registrations":[{"type":"codex","project":"/Users/remma/dev/ops-hub"}]}}}"#,
+        )
+        .expect("ops config");
+        fs::write(
+            teams_dir.join("sakura-project/config.json"),
+            r#"{"name":"sakura-project","agents":{"opencode-review":{"registrations":[{"type":"opencode","project":"/Users/remma/dev/sakura/sakura-project"}]}}}"#,
+        )
+        .expect("sakura config");
+        let app = App::load(Paths {
+            db: db_path,
+            teams_dir,
+            scripts_dir: temp.path().join("scripts"),
+            audit_script: temp.path().join("agmsg-audit"),
+            report_dir: temp.path().join("reports"),
+        })
+        .expect("app");
+        (temp, app)
+    }
 
     #[test]
     fn renders_at_80_by_24() {
@@ -278,5 +328,82 @@ mod tests {
         assert!(snapshot.contains("10 AXES"));
         assert!(snapshot.contains("PAIR MATRIX 30d"));
         assert!(snapshot.contains("ACTIONS Z:"));
+    }
+
+    #[test]
+    fn agents_snapshot_contains_two_teams_and_three_identities_at_80_by_24() {
+        let (_temp, mut app) = agents_fixture();
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        app.agent_teams[0].identities[0].sent_30d = 123;
+        app.agent_teams[0].identities[0].received_30d = 456;
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| render(frame, &app)).expect("draw");
+        let snapshot = terminal.backend().to_string();
+        for needle in [
+            "ops-hub",
+            "sakura-project",
+            "claude-main",
+            "codex-worker",
+            "opencode-review",
+            "s123/r456",
+        ] {
+            assert!(snapshot.contains(needle), "agents snapshot missing {needle}");
+        }
+
+        assert_eq!(terminal.backend().size().expect("size").width, 80);
+        assert_eq!(terminal.backend().size().expect("size").height, 24);
+    }
+
+    #[test]
+    fn self_rename_modal_shows_bridge_warning_only_for_self() {
+        let (_temp, mut app) = agents_fixture();
+        app.current_identity = Some("claude-main".to_owned());
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE))
+            .expect("rename self");
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| render(frame, &app)).expect("draw self");
+        assert!(terminal.backend().to_string().contains("bridge restart"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .expect("close modal");
+        app.agent_identity_index = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE))
+            .expect("rename peer");
+        terminal.draw(|frame| render(frame, &app)).expect("draw peer");
+        assert!(!terminal.backend().to_string().contains("bridge restart"));
+    }
+
+    #[test]
+    fn team_rename_and_self_reset_modals_fit_at_80_by_24() {
+        let (_temp, mut app) = agents_fixture();
+        app.current_identity = Some("claude-main".to_owned());
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE))
+            .expect("team focus");
+        app.handle_key(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::NONE))
+            .expect("rename team");
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| render(frame, &app)).expect("draw team modal");
+        let snapshot = terminal.backend().to_string();
+        assert!(snapshot.contains("repo-slug"));
+        assert!(snapshot.contains("whoami"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .expect("close team modal");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .expect("identity focus");
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE))
+            .expect("self reset");
+        terminal.draw(|frame| render(frame, &app)).expect("draw self reset");
+        let snapshot = terminal.backend().to_string();
+        assert!(snapshot.contains("self-reset is refused"));
+        assert!(!snapshot.contains("confirm :"));
     }
 }

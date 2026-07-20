@@ -238,6 +238,47 @@ fn new_messages_do_not_cross_team_boundary() {
 }
 
 #[test]
+fn agent_inventory_flattens_registrations_and_isolates_broken_config() {
+    let fixture = Fixture::new();
+    let good = fixture.teams_dir.join("ops-hub");
+    let broken = fixture.teams_dir.join("broken-team");
+    fs::create_dir_all(&good).expect("good team");
+    fs::create_dir_all(&broken).expect("broken team");
+    fs::write(
+        good.join("config.json"),
+        r#"{"name":"ops-hub","agents":{"codex-worker":{"registrations":[{"type":"codex","project":"/tmp/one"},{"type":"codex","project":"/tmp/two"}]}}}"#,
+    )
+    .expect("good config");
+    fs::write(broken.join("config.json"), "{").expect("broken config");
+    fixture.insert(
+        "ops-hub",
+        "codex-worker",
+        "claude-main",
+        "hello",
+        "2999-01-01T00:00:00Z",
+        None,
+    );
+
+    let inventory = fixture
+        .database()
+        .agent_inventory(&fixture.teams_dir)
+        .expect("inventory");
+    let broken = inventory
+        .iter()
+        .find(|team| team.name == "broken-team")
+        .expect("broken team row");
+    assert!(broken.broken_config.is_some());
+    let good = inventory
+        .iter()
+        .find(|team| team.name == "ops-hub")
+        .expect("good team row");
+    assert_eq!(good.identities.len(), 2, "one row per registration");
+    assert_eq!(good.identities[0].name, "codex-worker");
+    assert_eq!(good.identities[0].sent_30d, 1);
+    assert_eq!(good.identities[0].last_seen_at.as_deref(), Some("2999-01-01T00:00:00Z"));
+}
+
+#[test]
 fn roster_and_member_summary_come_from_config_and_messages() {
     let fixture = Fixture::new();
     fixture.add_team("ops", &["claude", "codex"]);

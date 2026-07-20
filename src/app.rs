@@ -8,13 +8,17 @@ use crossterm::event::{
 };
 use ratatui::layout::Rect;
 
+use crate::agents::{
+    AgentFocus, AgentModal, AgentOperation, CLI_TYPES, SpawnModalState, SpawnStep,
+    validate_agent_name, validate_team_name,
+};
 use crate::audit::{AuditReport, build_markdown, parse_audit_stdout, report_stamp};
 use crate::config::Paths;
 use crate::db::{
-    ANALYTICS_WINDOW_DAYS, Database, MemberSummary, Message, PairMatrix, STALE_UNREAD_DAYS,
-    StaleUnread, TeamSummary, ZombieIdentity,
+    ANALYTICS_WINDOW_DAYS, AgentIdentitySummary, AgentTeamSummary, Database, MemberSummary,
+    Message, PairMatrix, STALE_UNREAD_DAYS, StaleUnread, TeamSummary, ZombieIdentity,
 };
-use crate::exec::CommandResult;
+use crate::exec::{CommandResult, reset_command_display};
 use crate::ui::{MouseTarget, SIDEBAR_DEFAULT_PCT, compute_layout, hit_test, resize_pct_from_column};
 
 const HISTORY_PAGE_SIZE: usize = 200;
@@ -39,6 +43,7 @@ pub enum Screen {
     Main,
     Composer,
     Audit,
+    Agents,
     Help,
 }
 
@@ -160,6 +165,7 @@ pub enum AppAction {
     RefreshAudit,
     ExportReport,
     Yank(String),
+    ManageAgent(AgentOperation),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -180,6 +186,7 @@ pub struct App {
     pub selected_message: usize,
     pub focus: Focus,
     pub screen: Screen,
+    pub help_return_screen: Screen,
     pub input_mode: InputMode,
     pub composer: Option<ComposerState>,
     pub draft: Option<ComposerState>,
@@ -212,6 +219,14 @@ pub struct App {
     pub search_query: Option<String>,
     /// Rendered text for the MEMBER info popup (`I` key); `None` = closed.
     pub member_info: Option<String>,
+    /// A押下時だけ読み込むagent registry。起動パスには載せない。
+    pub agent_teams: Vec<AgentTeamSummary>,
+    pub agent_team_index: usize,
+    pub agent_identity_index: usize,
+    pub agent_focus: AgentFocus,
+    pub agent_modal: Option<AgentModal>,
+    /// self rename後にbridge再起動が必要なことを画面ヘッダへ残す。
+    pub agent_restart_needed: Option<String>,
 }
 
 impl App {
@@ -232,6 +247,7 @@ impl App {
             selected_message: 0,
             focus: Focus::Teams,
             screen: Screen::Main,
+            help_return_screen: Screen::Main,
             input_mode: InputMode::Normal,
             composer: None,
             draft: None,
@@ -256,6 +272,12 @@ impl App {
             member_filter: None,
             search_query: None,
             member_info: None,
+            agent_teams: Vec::new(),
+            agent_team_index: 0,
+            agent_identity_index: 0,
+            agent_focus: AgentFocus::Identities,
+            agent_modal: None,
+            agent_restart_needed: None,
         };
         app.reload_selected_team()?;
         Ok(app)
@@ -275,6 +297,15 @@ impl App {
 
     pub fn selected_message(&self) -> Option<&Message> {
         self.messages.get(self.selected_message)
+    }
+
+    pub fn selected_agent_team(&self) -> Option<&AgentTeamSummary> {
+        self.agent_teams.get(self.agent_team_index)
+    }
+
+    pub fn selected_agent_identity(&self) -> Option<&AgentIdentitySummary> {
+        self.selected_agent_team()
+            .and_then(|team| team.identities.get(self.agent_identity_index))
     }
 
     /// The yank source is the model's full body, never the folded rendering.
@@ -330,11 +361,12 @@ impl App {
                     key.code,
                     KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
                 ) {
-                    self.screen = Screen::Main;
+                    self.screen = self.help_return_screen;
                 }
                 Ok(AppAction::None)
             }
             Screen::Audit => self.handle_audit_key(key),
+            Screen::Agents => self.handle_agents_key(key),
             Screen::Main => self.handle_main_key(key),
         }
     }
@@ -599,6 +631,7 @@ impl App {
             KeyCode::Char('r') => return self.mark_selected_action(),
             KeyCode::Char('R') => return self.mark_team_action(),
             KeyCode::Char('a') => return self.open_audit(),
+            KeyCode::Char('A') => self.open_agents(),
             KeyCode::Char('x') | KeyCode::Char('X') => self.toggle_message_fold(),
             KeyCode::Char('I') => self.toggle_member_info()?,
             KeyCode::Char('F') => self.toggle_member_filter(),
@@ -611,10 +644,579 @@ impl App {
                     return Ok(AppAction::Yank(body.to_owned()));
                 }
             }
-            KeyCode::Char('?') => self.screen = Screen::Help,
+            KeyCode::Char('?') => {
+                self.help_return_screen = Screen::Main;
+                self.screen = Screen::Help;
+            }
             _ => {}
         }
         Ok(AppAction::None)
+    }
+
+    fn open_agents(&mut self) {
+        self.screen = Screen::Agents;
+        self.agent_modal = None;
+        if let Err(error) = self.reload_agents() {
+            self.set_error(&error);
+        }
+    }
+
+    fn handle_agents_key(&mut self, key: KeyEvent) -> Result<AppAction> {
+        if self.agent_modal.is_some() {
+            return self.handle_agent_modal_key(key);
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('A') => {
+                self.screen = Screen::Main;
+            }
+            KeyCode::Tab => {
+                self.agent_focus = match self.agent_focus {
+                    AgentFocus::Teams => AgentFocus::Identities,
+                    AgentFocus::Identities => AgentFocus::Teams,
+                };
+            }
+            KeyCode::Char('t') => self.agent_focus = AgentFocus::Teams,
+            KeyCode::Enter if self.agent_focus == AgentFocus::Teams => {
+                self.agent_focus = AgentFocus::Identities;
+            }
+            KeyCode::Char('j') | KeyCode::Down => self.move_agent_cursor(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_agent_cursor(-1),
+            KeyCode::Char('g') => self.move_agent_edge(false),
+            KeyCode::Char('G') => self.move_agent_edge(true),
+            KeyCode::Char('r') => {
+                if let Err(error) = self.reload_agents() {
+                    self.set_error(&error);
+                } else {
+                    self.status = StatusLine {
+                        text: "agents reloaded".to_owned(),
+                        is_error: false,
+                    };
+                }
+            }
+            KeyCode::Char('n') => {
+                self.agent_modal = Some(AgentModal::Spawn(SpawnModalState::new(
+                    self.agent_team_index,
+                )));
+            }
+            KeyCode::Char('R') if self.agent_focus == AgentFocus::Identities => {
+                if let Some(target) = self.selected_agent_identity().cloned() {
+                    let self_rename = self.current_identity.as_deref() == Some(&target.name);
+                    self.agent_modal = Some(AgentModal::Rename {
+                        target,
+                        input: String::new(),
+                        confirming: false,
+                        self_rename,
+                    });
+                }
+            }
+            KeyCode::Char('T') if self.agent_focus == AgentFocus::Teams => {
+                if let Some(team) = self.selected_agent_team() {
+                    self.agent_modal = Some(AgentModal::RenameTeam {
+                        old: team.name.clone(),
+                        input: String::new(),
+                        confirming: false,
+                    });
+                }
+            }
+            KeyCode::Char('X') | KeyCode::Delete
+                if self.agent_focus == AgentFocus::Identities =>
+            {
+                if let Some(target) = self.selected_agent_identity().cloned() {
+                    let blocked = self.current_identity.as_deref() == Some(&target.name);
+                    if blocked {
+                        self.status = StatusLine {
+                            text: "self-reset refused; use the session-side drop command".to_owned(),
+                            is_error: true,
+                        };
+                    }
+                    self.agent_modal = Some(AgentModal::Reset {
+                        target,
+                        confirm: String::new(),
+                        blocked,
+                    });
+                }
+            }
+            KeyCode::Char('L') if self.agent_focus == AgentFocus::Teams => {
+                self.open_leave_modal();
+            }
+            KeyCode::Char('?') => {
+                self.help_return_screen = Screen::Agents;
+                self.screen = Screen::Help;
+            }
+            _ => {}
+        }
+        Ok(AppAction::None)
+    }
+
+    fn move_agent_cursor(&mut self, step: isize) {
+        match self.agent_focus {
+            AgentFocus::Teams => {
+                self.agent_team_index = move_bounded(
+                    self.agent_team_index,
+                    self.agent_teams.len(),
+                    step,
+                );
+                self.agent_identity_index = 0;
+            }
+            AgentFocus::Identities => {
+                let length = self
+                    .selected_agent_team()
+                    .map(|team| team.identities.len())
+                    .unwrap_or_default();
+                self.agent_identity_index =
+                    move_bounded(self.agent_identity_index, length, step);
+            }
+        }
+    }
+
+    fn move_agent_edge(&mut self, last: bool) {
+        match self.agent_focus {
+            AgentFocus::Teams => {
+                self.agent_team_index = if last {
+                    self.agent_teams.len().saturating_sub(1)
+                } else {
+                    0
+                };
+                self.agent_identity_index = 0;
+            }
+            AgentFocus::Identities => {
+                self.agent_identity_index = if last {
+                    self.selected_agent_team()
+                        .map(|team| team.identities.len().saturating_sub(1))
+                        .unwrap_or_default()
+                } else {
+                    0
+                };
+            }
+        }
+    }
+
+    fn open_leave_modal(&mut self) {
+        let Some(team) = self.selected_agent_team().map(|team| team.name.clone()) else {
+            return;
+        };
+        let Some(agent) = self.current_identity.clone() else {
+            self.status = StatusLine {
+                text: "leave requires AGMSG_IDENTITY for the current session".to_owned(),
+                is_error: true,
+            };
+            return;
+        };
+        let registered = self
+            .selected_agent_team()
+            .is_some_and(|selected| selected.identities.iter().any(|row| row.name == agent));
+        if !registered {
+            self.status = StatusLine {
+                text: format!("{agent} is not registered in {team}"),
+                is_error: true,
+            };
+            return;
+        }
+        self.agent_modal = Some(AgentModal::Leave {
+            team,
+            agent,
+            confirm: String::new(),
+        });
+    }
+
+    fn handle_agent_modal_key(&mut self, key: KeyEvent) -> Result<AppAction> {
+        let Some(mut modal) = self.agent_modal.take() else {
+            return Ok(AppAction::None);
+        };
+        let mut keep_open = true;
+        let mut action = AppAction::None;
+        match &mut modal {
+            AgentModal::Spawn(state) => match state.step {
+                SpawnStep::Team => match key.code {
+                    KeyCode::Esc => keep_open = false,
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        state.team_index = move_bounded(
+                            state.team_index,
+                            self.agent_teams.len().saturating_add(1),
+                            1,
+                        );
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        state.team_index = move_bounded(
+                            state.team_index,
+                            self.agent_teams.len().saturating_add(1),
+                            -1,
+                        );
+                    }
+                    KeyCode::Enter => {
+                        state.new_team = state.team_index == self.agent_teams.len();
+                        state.step = if state.new_team {
+                            SpawnStep::NewTeam
+                        } else {
+                            SpawnStep::CliType
+                        };
+                    }
+                    _ => {}
+                },
+                SpawnStep::NewTeam => match key.code {
+                    KeyCode::Esc => {
+                        state.step = SpawnStep::Team;
+                        state.new_team = false;
+                    }
+                    KeyCode::Backspace => {
+                        state.team_input.pop();
+                    }
+                    KeyCode::Enter => match validate_team_name(&state.team_input) {
+                        Ok(()) => state.step = SpawnStep::CliType,
+                        Err(error) => self.status = validation_status(error),
+                    },
+                    KeyCode::Char(character) if plain_text_key(key) => {
+                        state.team_input.push(character);
+                    }
+                    _ => {}
+                },
+                SpawnStep::CliType => match key.code {
+                    KeyCode::Esc => {
+                        state.step = if state.new_team {
+                            SpawnStep::NewTeam
+                        } else {
+                            SpawnStep::Team
+                        };
+                    }
+                    KeyCode::Char('j') | KeyCode::Right | KeyCode::Down => {
+                        state.type_index = (state.type_index + 1) % CLI_TYPES.len();
+                    }
+                    KeyCode::Char('k') | KeyCode::Left | KeyCode::Up => {
+                        state.type_index = if state.type_index == 0 {
+                            CLI_TYPES.len() - 1
+                        } else {
+                            state.type_index - 1
+                        };
+                    }
+                    KeyCode::Enter => state.step = SpawnStep::Name,
+                    _ => {}
+                },
+                SpawnStep::Name => match key.code {
+                    KeyCode::Esc => state.step = SpawnStep::CliType,
+                    KeyCode::Backspace => {
+                        state.name.pop();
+                    }
+                    KeyCode::Enter => {
+                        let agent_type = state.agent_type();
+                        match validate_agent_name(&state.name, agent_type) {
+                            Err(error) => self.status = validation_status(error),
+                            Ok(()) => {
+                                let team = if state.new_team {
+                                    state.team_input.clone()
+                                } else {
+                                    self.agent_teams
+                                        .get(state.team_index)
+                                        .map(|team| team.name.clone())
+                                        .unwrap_or_default()
+                                };
+                                let exists = self.agent_teams.iter().any(|team| {
+                                    team.identities.iter().any(|row| row.name == state.name)
+                                });
+                                if exists && !state.new_team {
+                                    self.status = validation_status(
+                                        "existing agent can only join a new team".to_owned(),
+                                    );
+                                } else if exists {
+                                    let project = env::current_dir()
+                                        .context("cwdを取得できません")?
+                                        .to_string_lossy()
+                                        .into_owned();
+                                    action = AppAction::ManageAgent(AgentOperation::Join {
+                                        team,
+                                        agent: state.name.clone(),
+                                        agent_type: agent_type.to_owned(),
+                                        project,
+                                    });
+                                    keep_open = false;
+                                } else {
+                                    action = AppAction::ManageAgent(AgentOperation::Spawn {
+                                        team,
+                                        agent_type: agent_type.to_owned(),
+                                        name: state.name.clone(),
+                                    });
+                                    keep_open = false;
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char(character) if plain_text_key(key) => state.name.push(character),
+                    _ => {}
+                },
+            },
+            AgentModal::Rename {
+                target,
+                input,
+                confirming,
+                self_rename,
+            } => {
+                if *confirming {
+                    match key.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            action = AppAction::ManageAgent(AgentOperation::Rename {
+                                team: target.team.clone(),
+                                old: target.name.clone(),
+                                new: input.clone(),
+                                self_rename: *self_rename,
+                            });
+                            keep_open = false;
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('N') => *confirming = false,
+                        KeyCode::Esc => keep_open = false,
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => keep_open = false,
+                        KeyCode::Backspace => {
+                            input.pop();
+                        }
+                        KeyCode::Enter => match validate_agent_name(input, &target.agent_type) {
+                            Ok(()) => *confirming = true,
+                            Err(error) => self.status = validation_status(error),
+                        },
+                        KeyCode::Char(character) if plain_text_key(key) => input.push(character),
+                        _ => {}
+                    }
+                }
+            }
+            AgentModal::RenameTeam {
+                old,
+                input,
+                confirming,
+            } => {
+                if *confirming {
+                    match key.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            action = AppAction::ManageAgent(AgentOperation::RenameTeam {
+                                old: old.clone(),
+                                new: input.clone(),
+                            });
+                            keep_open = false;
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('N') => *confirming = false,
+                        KeyCode::Esc => keep_open = false,
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => keep_open = false,
+                        KeyCode::Backspace => {
+                            input.pop();
+                        }
+                        KeyCode::Enter => match validate_team_name(input) {
+                            Ok(()) => *confirming = true,
+                            Err(error) => self.status = validation_status(error),
+                        },
+                        KeyCode::Char(character) if plain_text_key(key) => input.push(character),
+                        _ => {}
+                    }
+                }
+            }
+            AgentModal::Reset {
+                target,
+                confirm,
+                blocked,
+            } => {
+                if *blocked {
+                    if key.code == KeyCode::Esc {
+                        keep_open = false;
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => keep_open = false,
+                        KeyCode::Backspace => {
+                            confirm.pop();
+                        }
+                        KeyCode::Enter if confirm == "YES" => {
+                            action = AppAction::ManageAgent(AgentOperation::Reset {
+                                project: target.project.clone(),
+                                agent_type: target.agent_type.clone(),
+                                agent: target.name.clone(),
+                            });
+                            keep_open = false;
+                        }
+                        KeyCode::Enter => {
+                            self.status = validation_status("type YES exactly".to_owned());
+                        }
+                        KeyCode::Char(character) if plain_text_key(key) => confirm.push(character),
+                        _ => {}
+                    }
+                }
+            }
+            AgentModal::Leave {
+                team,
+                agent,
+                confirm,
+            } => match key.code {
+                KeyCode::Esc => keep_open = false,
+                KeyCode::Backspace => {
+                    confirm.pop();
+                }
+                KeyCode::Enter if confirm == "YES" => {
+                    action = AppAction::ManageAgent(AgentOperation::Leave {
+                        team: team.clone(),
+                        agent: agent.clone(),
+                    });
+                    keep_open = false;
+                }
+                KeyCode::Enter => {
+                    self.status = validation_status("type YES exactly".to_owned());
+                }
+                KeyCode::Char(character) if plain_text_key(key) => confirm.push(character),
+                _ => {}
+            },
+            AgentModal::JoinForce {
+                team,
+                agent,
+                agent_type,
+                project,
+            } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    action = AppAction::ManageAgent(AgentOperation::JoinForce {
+                        team: team.clone(),
+                        agent: agent.clone(),
+                        agent_type: agent_type.clone(),
+                        project: project.clone(),
+                    });
+                    keep_open = false;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => keep_open = false,
+                _ => {}
+            },
+        }
+        if keep_open {
+            self.agent_modal = Some(modal);
+        }
+        Ok(action)
+    }
+
+    pub fn complete_agent_operation(
+        &mut self,
+        operation: &AgentOperation,
+        result: &CommandResult,
+    ) -> Result<()> {
+        self.refresh_after_agent_operation()?;
+        if !result.success {
+            let detail = command_failure_detail(result);
+            if let AgentOperation::Join {
+                team,
+                agent,
+                agent_type,
+                project,
+            } = operation
+                && detail.contains("was renamed to")
+            {
+                self.agent_modal = Some(AgentModal::JoinForce {
+                    team: team.clone(),
+                    agent: agent.clone(),
+                    agent_type: agent_type.clone(),
+                    project: project.clone(),
+                });
+            }
+            self.status = StatusLine {
+                text: detail,
+                is_error: true,
+            };
+            return Ok(());
+        }
+
+        if matches!(operation, AgentOperation::Reset { .. })
+            && result.stdout.contains("No registrations removed.")
+        {
+            self.status = StatusLine {
+                text: "⚠ No registrations removed.".to_owned(),
+                is_error: false,
+            };
+            return Ok(());
+        }
+
+        self.status = match operation {
+            AgentOperation::Spawn { .. } => StatusLine {
+                text: "spawned --no-wait; agent is starting in another pane/window".to_owned(),
+                is_error: false,
+            },
+            AgentOperation::Rename {
+                new,
+                self_rename: true,
+                ..
+            } => {
+                self.agent_restart_needed = Some(new.clone());
+                StatusLine {
+                    text: "renamed; bridge restart required".to_owned(),
+                    is_error: false,
+                }
+            }
+            AgentOperation::RenameTeam { .. } => StatusLine {
+                text: "⚠ renamed team; members in other projects must rerun whoami".to_owned(),
+                is_error: false,
+            },
+            _ => StatusLine {
+                text: if result.stdout.is_empty() {
+                    "agent operation completed".to_owned()
+                } else {
+                    result.stdout.clone()
+                },
+                is_error: false,
+            },
+        };
+        Ok(())
+    }
+
+    pub fn complete_agent_error(&mut self, error: &anyhow::Error) {
+        let refresh_error = self.refresh_after_agent_operation().err();
+        self.status = StatusLine {
+            text: refresh_error
+                .map(|refresh| format!("{error}; reload failed: {refresh}"))
+                .unwrap_or_else(|| error.to_string()),
+            is_error: true,
+        };
+    }
+
+    fn refresh_after_agent_operation(&mut self) -> Result<()> {
+        self.refresh_team_summaries()?;
+        self.reload_selected_team()?;
+        self.reload_agents()?;
+        Ok(())
+    }
+
+    fn reload_agents(&mut self) -> Result<()> {
+        let selected_team = self
+            .selected_agent_team()
+            .map(|team| team.name.clone());
+        let selected_identity = self.selected_agent_identity().map(|identity| {
+            (
+                identity.name.clone(),
+                identity.agent_type.clone(),
+                identity.project.clone(),
+            )
+        });
+        self.agent_teams = self.database.agent_inventory(&self.paths.teams_dir)?;
+        self.agent_team_index = selected_team
+            .as_deref()
+            .and_then(|name| self.agent_teams.iter().position(|team| team.name == name))
+            .unwrap_or_else(|| {
+                self.agent_team_index
+                    .min(self.agent_teams.len().saturating_sub(1))
+            });
+        self.agent_identity_index = selected_identity
+            .as_ref()
+            .and_then(|(name, agent_type, project)| {
+                self.selected_agent_team().and_then(|team| {
+                    team.identities.iter().position(|identity| {
+                        &identity.name == name
+                            && &identity.agent_type == agent_type
+                            && &identity.project == project
+                    })
+                })
+            })
+            .unwrap_or_else(|| {
+                self.agent_identity_index.min(
+                    self.selected_agent_team()
+                        .map(|team| team.identities.len().saturating_sub(1))
+                        .unwrap_or_default(),
+                )
+            });
+        Ok(())
     }
 
     fn handle_composer_key(&mut self, key: KeyEvent) -> Result<AppAction> {
@@ -782,11 +1384,17 @@ impl App {
     fn show_reset_command(&mut self) {
         let command = match self.selected_audit_item() {
             Some(AuditSelection::Zombie(zombie)) => {
-                let agent_type = zombie.agent.split('-').next().unwrap_or(&zombie.agent);
-                Some(format!(
-                    "AGMSG_RESOLVE_PROJECT=0 ~/.agents/skills/agmsg/scripts/reset.sh {} {} {}",
-                    zombie.team, agent_type, zombie.agent
-                ))
+                Database::agent_registration(&self.paths.teams_dir, &zombie.team, &zombie.agent)
+                    .ok()
+                    .flatten()
+                    .map(|registration| {
+                        reset_command_display(
+                            &self.paths.scripts_dir,
+                            &registration.project,
+                            &registration.agent_type,
+                            &zombie.agent,
+                        )
+                    })
             }
             _ => None,
         };
@@ -1361,6 +1969,40 @@ fn next_index(current: usize, length: usize) -> usize {
     }
 }
 
+fn move_bounded(current: usize, length: usize, step: isize) -> usize {
+    if length == 0 {
+        return 0;
+    }
+    if step < 0 {
+        current.saturating_sub(step.unsigned_abs()).min(length - 1)
+    } else {
+        current.saturating_add(step as usize).min(length - 1)
+    }
+}
+
+fn plain_text_key(key: KeyEvent) -> bool {
+    !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+fn validation_status(message: String) -> StatusLine {
+    StatusLine {
+        text: message,
+        is_error: true,
+    }
+}
+
+fn command_failure_detail(result: &CommandResult) -> String {
+    if !result.stderr.is_empty() {
+        result.stderr.clone()
+    } else if !result.stdout.is_empty() {
+        result.stdout.clone()
+    } else {
+        format!("agent script failed (exit {:?})", result.exit_code)
+    }
+}
+
 /// First `FOLD_PREVIEW_LINES` lines of a folded body, plus how many
 /// characters were left out. Splits on raw `\n` (not `highlight_body`'s
 /// output) so the char count in the trim note matches what `X` actually
@@ -1384,7 +2026,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{App, AppAction, BodySizeLevel, ComposerState, Focus, InputMode, Screen};
+    use crate::agents::{AgentFocus, AgentModal, AgentOperation};
     use crate::config::Paths;
+    use crate::exec::CommandResult;
 
     fn fixture_app_with_messages(rows: &[(&str, &str, &str)]) -> (TempDir, App) {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1417,7 +2061,7 @@ mod tests {
         fs::create_dir_all(teams_dir.join("ops")).expect("team dir");
         fs::write(
             teams_dir.join("ops/config.json"),
-            r#"{"agents":{"claude-main":{},"codex-worker":{},"cursor-1":{}}}"#,
+            r#"{"agents":{"claude-main":{"registrations":[{"type":"claude-code","project":"/tmp/ops"}]},"codex-worker":{"registrations":[{"type":"codex","project":"/tmp/ops"}]},"cursor-1":{"registrations":[{"type":"cursor","project":"/tmp/ops"}]}}}"#,
         )
         .expect("config");
         let app = App::load(Paths {
@@ -1452,7 +2096,7 @@ mod tests {
         fs::create_dir_all(teams_dir.join("ops")).expect("team dir");
         fs::write(
             teams_dir.join("ops/config.json"),
-            r#"{"agents":{"claude-main":{},"codex-worker":{}}}"#,
+            r#"{"agents":{"claude-main":{"registrations":[{"type":"claude-code","project":"/tmp/ops"}]},"codex-worker":{"registrations":[{"type":"codex","project":"/tmp/ops"}]}}}"#,
         )
         .expect("config");
         let app = App::load(Paths {
@@ -1686,5 +2330,220 @@ mod tests {
             AppAction::Yank(body) => assert_eq!(body, long_body),
             _ => panic!("Room y must request a full-body yank"),
         }
+    }
+
+    #[test]
+    fn agents_toggle_is_lazy_and_preserves_main_selection_state() {
+        let (_temp, mut app) = fixture_app();
+        app.focus = Focus::Members;
+        app.selected_member = 1;
+        assert!(app.agent_teams.is_empty(), "inventory must be lazy");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        assert_eq!(app.screen, Screen::Agents);
+        assert_eq!(app.agent_teams.len(), 1);
+        assert_eq!(app.agent_teams[0].identities.len(), 2);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE))
+            .expect("agents help");
+        assert_eq!(app.screen, Screen::Help);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .expect("close agents help");
+        assert_eq!(app.screen, Screen::Agents);
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .expect("close agents");
+        assert_eq!(app.screen, Screen::Main);
+        assert_eq!(app.focus, Focus::Members);
+        assert_eq!(app.selected_member, 1);
+    }
+
+    #[test]
+    fn rename_requires_enter_then_y_and_marks_self_for_bridge_restart() {
+        let (_temp, mut app) = fixture_app();
+        app.current_identity = Some("claude-main".to_owned());
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE))
+            .expect("open rename");
+        assert!(matches!(
+            app.agent_modal,
+            Some(AgentModal::Rename {
+                self_rename: true,
+                ..
+            })
+        ));
+
+        let premature = app
+            .handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .expect("premature y");
+        assert!(matches!(premature, AppAction::None));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .expect("cancel rename");
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE))
+            .expect("reopen rename");
+        for character in "claude-code-lead".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE))
+                .expect("type rename");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .expect("confirm stage");
+        let action = app
+            .handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .expect("confirm rename");
+        assert!(matches!(
+            action,
+            AppAction::ManageAgent(AgentOperation::Rename {
+                self_rename: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn reset_refuses_self_and_requires_exact_uppercase_yes() {
+        let (_temp, mut app) = fixture_app();
+        app.current_identity = Some("claude-main".to_owned());
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE))
+            .expect("self reset");
+        assert!(matches!(
+            app.agent_modal,
+            Some(AgentModal::Reset { blocked: true, .. })
+        ));
+        let blocked = app
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .expect("blocked enter");
+        assert!(matches!(blocked, AppAction::None));
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .expect("close blocked modal");
+        app.current_identity = Some("other-agent".to_owned());
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE))
+            .expect("open reset");
+        for character in "yes".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE))
+                .expect("type lowercase");
+        }
+        let rejected = app
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .expect("reject lowercase");
+        assert!(matches!(rejected, AppAction::None));
+        for _ in 0..3 {
+            app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE))
+                .expect("clear confirm");
+        }
+        for character in "YES".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE))
+                .expect("type uppercase");
+        }
+        let accepted = app
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .expect("accept reset");
+        assert!(matches!(
+            accepted,
+            AppAction::ManageAgent(AgentOperation::Reset { .. })
+        ));
+    }
+
+    #[test]
+    fn leave_is_team_focus_only_and_requires_exact_yes() {
+        let (_temp, mut app) = fixture_app();
+        app.current_identity = Some("claude-main".to_owned());
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        let ignored = app
+            .handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE))
+            .expect("identity focus leave");
+        assert!(matches!(ignored, AppAction::None));
+        assert!(app.agent_modal.is_none());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE))
+            .expect("team focus");
+        assert_eq!(app.agent_focus, AgentFocus::Teams);
+        app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE))
+            .expect("open leave");
+        assert!(matches!(app.agent_modal, Some(AgentModal::Leave { .. })));
+        for character in "YES".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE))
+                .expect("type YES");
+        }
+        let action = app
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .expect("leave");
+        assert!(matches!(
+            action,
+            AppAction::ManageAgent(AgentOperation::Leave { .. })
+        ));
+    }
+
+    #[test]
+    fn agent_command_errors_fall_back_to_stdout_and_reset_noop_warns() {
+        let (_temp, mut app) = fixture_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        let rename = AgentOperation::Rename {
+            team: "ops".to_owned(),
+            old: "codex-worker".to_owned(),
+            new: "codex-review".to_owned(),
+            self_rename: false,
+        };
+        app.complete_agent_operation(
+            &rename,
+            &CommandResult {
+                success: false,
+                exit_code: Some(1),
+                stdout: "Agent codex-worker not in team".to_owned(),
+                stderr: String::new(),
+            },
+        )
+        .expect("failed rename completion");
+        assert_eq!(app.status.text, "Agent codex-worker not in team");
+        assert!(app.status.is_error);
+
+        let join = AgentOperation::Join {
+            team: "new-team".to_owned(),
+            agent: "codex-worker".to_owned(),
+            agent_type: "codex".to_owned(),
+            project: "/tmp/ops".to_owned(),
+        };
+        app.complete_agent_operation(
+            &join,
+            &CommandResult {
+                success: false,
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: "'codex-worker' was renamed to 'codex-review'".to_owned(),
+            },
+        )
+        .expect("join tombstone completion");
+        assert!(matches!(app.agent_modal, Some(AgentModal::JoinForce { .. })));
+        let force = app
+            .handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .expect("force join confirmation");
+        assert!(matches!(
+            force,
+            AppAction::ManageAgent(AgentOperation::JoinForce { .. })
+        ));
+
+        let reset = AgentOperation::Reset {
+            project: "/tmp/ops".to_owned(),
+            agent_type: "codex".to_owned(),
+            agent: "codex-worker".to_owned(),
+        };
+        app.complete_agent_operation(
+            &reset,
+            &CommandResult {
+                success: true,
+                exit_code: Some(0),
+                stdout: "No registrations removed.".to_owned(),
+                stderr: String::new(),
+            },
+        )
+        .expect("reset no-op completion");
+        assert_eq!(app.status.text, "⚠ No registrations removed.");
+        assert!(!app.status.is_error);
     }
 }

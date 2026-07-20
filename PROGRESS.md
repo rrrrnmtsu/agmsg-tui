@@ -1,5 +1,10 @@
 # Progress
 
+- 2026-07-20: Phase 7 S7-1〜S7-6（Agents画面、spawn/join、agent/team rename、reset、leave）を実装。
+- 2026-07-20: 65/65 tests（新規12）、clippy `-D warnings`、release build warning zero、80x24 Agents/全モーダルsnapshotを確認。
+- 2026-07-20: release startup probeはwarmup 1回後10回平均5.298ms。
+- 2026-07-20: `ScriptRunner::reset`専用経路で`AGMSG_RESOLVE_PROJECT=0`を固定し、fake scriptでenv=0と空白入りproject argvを確認。実registryへの破壊的reset/spawnは未実行。
+
 - 2026-07-20: Phase 6 S6-1〜S6-4（検索、Esc guard/draft、help/footer、OSC 52 yank）を実装。
 - 2026-07-20: 53/53 tests、clippy `-D warnings`、release build warning zero、80x24 main/help snapshotを確認。
 - 2026-07-20: 実DB 5 teams / 754 messages。80x24 startup probe 10回は平均 6.246ms。

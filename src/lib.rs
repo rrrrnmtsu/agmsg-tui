@@ -1,4 +1,5 @@
 pub mod app;
+pub mod agents;
 pub mod audit;
 pub mod clipboard;
 pub mod color;

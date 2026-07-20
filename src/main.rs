@@ -16,6 +16,7 @@ use ratatui::layout::Rect;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 
+use agmsg_tui::agents::AgentOperation;
 use agmsg_tui::app::{App, AppAction, Screen};
 use agmsg_tui::clipboard;
 use agmsg_tui::config::{Cli, Paths};
@@ -205,6 +206,45 @@ async fn execute_action(
             }
             Err(error) => app.set_error(&error),
         },
+        AppAction::ManageAgent(operation) => {
+            let result = match &operation {
+                AgentOperation::Spawn {
+                    team,
+                    agent_type,
+                    name,
+                } => scripts.spawn(team, agent_type, name, &[]).await,
+                AgentOperation::Join {
+                    team,
+                    agent,
+                    agent_type,
+                    project,
+                } => scripts.join(team, agent, agent_type, project).await,
+                AgentOperation::JoinForce {
+                    team,
+                    agent,
+                    agent_type,
+                    project,
+                } => scripts.join_force(team, agent, agent_type, project).await,
+                AgentOperation::Rename {
+                    team, old, new, ..
+                } => scripts.rename(team, old, new).await,
+                AgentOperation::RenameTeam { old, new } => scripts.rename_team(old, new).await,
+                AgentOperation::Reset {
+                    project,
+                    agent_type,
+                    agent,
+                } => scripts.reset(project, agent_type, agent).await,
+                AgentOperation::Leave { team, agent } => scripts.leave(team, agent).await,
+            };
+            match result {
+                Ok(result) => {
+                    if let Err(error) = app.complete_agent_operation(&operation, &result) {
+                        app.complete_agent_error(&error);
+                    }
+                }
+                Err(error) => app.complete_agent_error(&error),
+            }
+        }
     }
 }
 

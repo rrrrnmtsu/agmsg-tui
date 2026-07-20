@@ -1,8 +1,9 @@
-agmsg-tui Phase 6 complete on master.
+agmsg-tui Phase 7 complete on master.
 
-- cargo test: 53 passed (6 new)
-- cargo clippy --all-targets -- -D warnings: passed
+- cargo test: 65 passed (12 new)
+- cargo clippy -- -D warnings: passed
 - cargo build --release: warning zero
-- 80x24 main/help snapshots: passed
-- startup probe (10 runs): avg 6.246ms
-- OSC 52 PTY output: passed; tmux/mosh and pbcopy blocked by sandbox
+- 80x24 Agents and modal snapshots: passed
+- startup probe (warmup 1 + 10 runs): avg 5.298ms
+- ScriptRunner::reset: AGMSG_RESOLVE_PROJECT=0 fixed and regression-tested
+- real destructive spawn/reset: not executed
