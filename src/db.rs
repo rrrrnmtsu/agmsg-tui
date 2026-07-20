@@ -1,0 +1,253 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::Value;
+
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub id: i64,
+    pub team: String,
+    pub from_agent: String,
+    pub to_agent: String,
+    pub body: String,
+    pub created_at: String,
+    pub read_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamSummary {
+    pub name: String,
+    pub unread_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberSummary {
+    pub name: String,
+    pub last_message_at: Option<String>,
+    pub unread_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryPage {
+    pub messages: Vec<Message>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct TeamConfig {
+    #[serde(default)]
+    agents: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Database {
+    path: PathBuf,
+}
+
+impl Database {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    fn connect(&self) -> Result<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection = Connection::open_with_flags(&self.path, flags)
+            .with_context(|| format!("DBを読み取り専用で開けません: {}", self.path.display()))?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        Ok(connection)
+    }
+
+    pub fn validate_schema(&self) -> Result<()> {
+        let connection = self.connect()?;
+        let mut statement = connection.prepare("PRAGMA table_info(messages)")?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        let expected = [
+            "id",
+            "team",
+            "from_agent",
+            "to_agent",
+            "body",
+            "created_at",
+            "read_at",
+        ];
+        if expected.iter().any(|column| !columns.contains(*column)) {
+            bail!("messages テーブルのスキーマが要件と一致しません");
+        }
+        Ok(())
+    }
+
+    pub fn team_names(&self, teams_dir: &Path) -> Result<Vec<String>> {
+        let mut names = BTreeSet::new();
+        if teams_dir.is_dir() {
+            for entry in fs::read_dir(teams_dir)
+                .with_context(|| format!("teamディレクトリを読めません: {}", teams_dir.display()))?
+            {
+                let entry = entry?;
+                if entry.file_type()?.is_dir()
+                    && let Some(name) = entry.file_name().to_str()
+                {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+
+        let connection = self.connect()?;
+        let mut statement = connection.prepare("SELECT DISTINCT team FROM messages")?;
+        for name in statement.query_map([], |row| row.get::<_, String>(0))? {
+            names.insert(name?);
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    pub fn team_summaries(&self, teams_dir: &Path) -> Result<Vec<TeamSummary>> {
+        let unread = self.unread_counts()?;
+        Ok(self
+            .team_names(teams_dir)?
+            .into_iter()
+            .map(|name| TeamSummary {
+                unread_count: unread.get(&name).copied().unwrap_or_default(),
+                name,
+            })
+            .collect())
+    }
+
+    pub fn load_roster(teams_dir: &Path, team: &str) -> Result<Vec<String>> {
+        let path = teams_dir.join(team).join("config.json");
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("rosterを読めません: {}", path.display()))?;
+        let config: TeamConfig = serde_json::from_str(&content)
+            .with_context(|| format!("roster JSONが不正です: {}", path.display()))?;
+        Ok(config.agents.into_keys().collect())
+    }
+
+    pub fn member_summaries(&self, teams_dir: &Path, team: &str) -> Result<Vec<MemberSummary>> {
+        let roster = Self::load_roster(teams_dir, team)?;
+        let connection = self.connect()?;
+        let mut statement = connection.prepare(
+            "SELECT MAX(created_at),
+                    COALESCE(SUM(CASE WHEN to_agent = ?2 AND read_at IS NULL THEN 1 ELSE 0 END), 0)
+             FROM messages
+             WHERE team = ?1 AND (from_agent = ?2 OR to_agent = ?2)",
+        )?;
+        roster
+            .into_iter()
+            .map(|name| {
+                let (last_message_at, unread_count): (Option<String>, i64) = statement
+                    .query_row(params![team, name], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                Ok(MemberSummary {
+                    name,
+                    last_message_at,
+                    unread_count: usize::try_from(unread_count).unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
+    pub fn history(&self, team: &str, before_id: Option<i64>, limit: usize) -> Result<HistoryPage> {
+        let fetch_limit =
+            i64::try_from(limit.saturating_add(1)).context("履歴件数が大きすぎます")?;
+        let connection = self.connect()?;
+        let mut statement = connection.prepare(
+            "SELECT id, team, from_agent, to_agent, body, created_at, read_at
+             FROM messages
+             WHERE team = ?1 AND (?2 IS NULL OR id < ?2)
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?3",
+        )?;
+        let mut messages = statement
+            .query_map(params![team, before_id, fetch_limit], map_message)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_more = messages.len() > limit;
+        messages.truncate(limit);
+        messages.reverse();
+        Ok(HistoryPage { messages, has_more })
+    }
+
+    pub fn unread_counts(&self) -> Result<HashMap<String, usize>> {
+        let connection = self.connect()?;
+        let mut statement = connection
+            .prepare("SELECT team, COUNT(*) FROM messages WHERE read_at IS NULL GROUP BY team")?;
+        let rows = statement.query_map([], |row| {
+            let team: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            Ok((team, usize::try_from(count).unwrap_or_default()))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+    }
+
+    pub fn unread_recipients(&self, team: &str) -> Result<Vec<String>> {
+        let connection = self.connect()?;
+        let mut statement = connection.prepare(
+            "SELECT DISTINCT to_agent FROM messages
+             WHERE team = ?1 AND read_at IS NULL ORDER BY to_agent",
+        )?;
+        Ok(statement
+            .query_map([team], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn new_messages_for_team(&self, team: &str, last_seen_id: i64) -> Result<Vec<Message>> {
+        let connection = self.connect()?;
+        let mut statement = connection.prepare(
+            "SELECT id, team, from_agent, to_agent, body, created_at, read_at
+             FROM messages
+             WHERE team = ?1 AND id > ?2
+             ORDER BY id ASC",
+        )?;
+        Ok(statement
+            .query_map(params![team, last_seen_id], map_message)?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn last_seen_id(&self) -> Result<i64> {
+        let connection = self.connect()?;
+        Ok(
+            connection.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |row| {
+                row.get(0)
+            })?,
+        )
+    }
+
+    pub fn message_count(&self) -> Result<usize> {
+        let connection = self.connect()?;
+        let count: i64 =
+            connection.query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))?;
+        Ok(usize::try_from(count).unwrap_or_default())
+    }
+
+    pub fn message_by_id(&self, id: i64) -> Result<Option<Message>> {
+        let connection = self.connect()?;
+        Ok(connection
+            .query_row(
+                "SELECT id, team, from_agent, to_agent, body, created_at, read_at
+                 FROM messages WHERE id = ?1",
+                [id],
+                map_message,
+            )
+            .optional()?)
+    }
+}
+
+fn map_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+    Ok(Message {
+        id: row.get(0)?,
+        team: row.get(1)?,
+        from_agent: row.get(2)?,
+        to_agent: row.get(3)?,
+        body: row.get(4)?,
+        created_at: row.get(5)?,
+        read_at: row.get(6)?,
+    })
+}

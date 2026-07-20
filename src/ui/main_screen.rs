@@ -1,0 +1,219 @@
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+
+use crate::app::{App, Focus};
+
+pub fn render(frame: &mut Frame<'_>, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(frame.area());
+    let sidebar_width = if chunks[0].width >= 80 { 24 } else { 20 };
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(sidebar_width), Constraint::Min(20)])
+        .split(chunks[0]);
+    render_sidebar(frame, app, columns[0]);
+    render_room(frame, app, columns[1]);
+
+    let status_style = if app.status.is_error {
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    frame.render_widget(
+        Paragraph::new(app.status.text.as_str()).style(status_style),
+        chunks[1],
+    );
+}
+
+fn render_sidebar(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .split(area);
+
+    let team_items: Vec<ListItem<'_>> = app
+        .teams
+        .iter()
+        .map(|team| {
+            let badge = if team.unread_count > 0 {
+                format!(" ●{}", team.unread_count)
+            } else {
+                String::new()
+            };
+            ListItem::new(format!("{}{}", team.name, badge))
+        })
+        .collect();
+    let mut team_state = ListState::default().with_selected(Some(app.selected_team));
+    let team_block = focused_block("TEAMS", app.focus == Focus::Teams);
+    frame.render_stateful_widget(
+        List::new(team_items)
+            .block(team_block)
+            .highlight_symbol("> ")
+            .highlight_style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        rows[0],
+        &mut team_state,
+    );
+
+    let member_items: Vec<ListItem<'_>> = app
+        .members
+        .iter()
+        .map(|member| {
+            let unread = if member.unread_count > 0 {
+                format!(" ●{}", member.unread_count)
+            } else {
+                String::new()
+            };
+            let last = member
+                .last_message_at
+                .as_deref()
+                .and_then(|value| value.get(11..16))
+                .unwrap_or("--:--");
+            ListItem::new(format!("{} {}{}", member.name, last, unread))
+        })
+        .collect();
+    let selected_member = (!app.members.is_empty()).then_some(app.selected_member);
+    let mut member_state = ListState::default().with_selected(selected_member);
+    frame.render_stateful_widget(
+        List::new(member_items)
+            .block(focused_block("MEMBERS", app.focus == Focus::Members))
+            .highlight_symbol("> ")
+            .highlight_style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        rows[1],
+        &mut member_state,
+    );
+}
+
+fn render_room(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let title = match app.selected_team_name() {
+        Some(team) => format!(
+            " agmsg-tui | # {team} | {} members | {} unread ",
+            app.members.len(),
+            app.total_unread()
+        ),
+        None => " agmsg-tui | no teams ".to_owned(),
+    };
+    let block = focused_block(&title, app.focus == Focus::Room);
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let visible_messages = (inner_height / 2).max(1);
+    let start = app
+        .selected_message
+        .saturating_sub(visible_messages.saturating_sub(1));
+    let mut lines = Vec::new();
+
+    for (index, message) in app.messages.iter().enumerate().skip(start) {
+        let selected = index == app.selected_message;
+        let marker = if selected { ">" } else { " " };
+        let read = if message.read_at.is_some() {
+            "✓read"
+        } else {
+            "unread"
+        };
+        let timestamp = compact_timestamp(&message.created_at);
+        let header_style = if selected {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{marker} {timestamp} {} → {} {read}",
+                message.from_agent, message.to_agent
+            ),
+            header_style,
+        )));
+        let body = if app.body_is_folded(message) {
+            format!("  [{}B body — Enterで展開]", message.body.len())
+        } else {
+            format!("  {}", message.body)
+        };
+        for line in body.lines() {
+            lines.push(Line::from(line.to_owned()));
+        }
+    }
+
+    if lines.is_empty() {
+        lines.push(Line::from("No messages."));
+    }
+    let footer = Line::from(vec![
+        Span::raw("  [c:compose] [r:read] [R:read-all] "),
+        Span::styled("[?:help]", Style::default().fg(Color::DarkGray)),
+    ]);
+    lines.push(footer);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+pub fn render_help(frame: &mut Frame<'_>) {
+    let area = centered_rect(68, 70, frame.area());
+    frame.render_widget(Clear, area);
+    let text = vec![
+        Line::from("j/k: move or scroll    g/G: first/latest"),
+        Line::from("Tab/Shift-Tab: focus   Enter: open/expand"),
+        Line::from("c: compose             r/R: read/read-all"),
+        Line::from("q/Esc: quit             ?: close help"),
+        Line::from(""),
+        Line::from("Composer: Tab=from, Shift-Tab=to, Ctrl-S=send"),
+        Line::from("Ctrl-A/E/W and arrows edit the body."),
+    ];
+    frame.render_widget(
+        Paragraph::new(text)
+            .block(Block::default().title(" help ").borders(Borders::ALL))
+            .alignment(Alignment::Left)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
+fn focused_block<'a>(title: &'a str, focused: bool) -> Block<'a> {
+    let style = if focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(style)
+}
+
+fn compact_timestamp(value: &str) -> &str {
+    value.get(5..16).unwrap_or(value)
+}
+
+pub(super) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vertical[1])[1]
+}
