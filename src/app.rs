@@ -187,6 +187,10 @@ pub struct App {
     pub focus: Focus,
     pub screen: Screen,
     pub help_return_screen: Screen,
+    /// Vertical scroll offset (lines) into the help popup; render-time
+    /// clamps it against actual content length, so no upper bound needs
+    /// tracking here.
+    pub help_scroll: u16,
     pub input_mode: InputMode,
     pub composer: Option<ComposerState>,
     pub draft: Option<ComposerState>,
@@ -248,6 +252,7 @@ impl App {
             focus: Focus::Teams,
             screen: Screen::Main,
             help_return_screen: Screen::Main,
+            help_scroll: 0,
             input_mode: InputMode::Normal,
             composer: None,
             draft: None,
@@ -357,11 +362,24 @@ impl App {
         match self.screen {
             Screen::Composer => self.handle_composer_key(key),
             Screen::Help => {
-                if matches!(
-                    key.code,
-                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')
-                ) {
-                    self.screen = self.help_return_screen;
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
+                        self.screen = self.help_return_screen;
+                        self.help_scroll = 0;
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.help_scroll = self.help_scroll.saturating_add(1);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.help_scroll = self.help_scroll.saturating_sub(1);
+                    }
+                    KeyCode::PageDown => {
+                        self.help_scroll = self.help_scroll.saturating_add(10);
+                    }
+                    KeyCode::PageUp => {
+                        self.help_scroll = self.help_scroll.saturating_sub(10);
+                    }
+                    _ => {}
                 }
                 Ok(AppAction::None)
             }
@@ -646,6 +664,7 @@ impl App {
             }
             KeyCode::Char('?') => {
                 self.help_return_screen = Screen::Main;
+                self.help_scroll = 0;
                 self.screen = Screen::Help;
             }
             _ => {}
@@ -741,6 +760,7 @@ impl App {
             }
             KeyCode::Char('?') => {
                 self.help_return_screen = Screen::Agents;
+                self.help_scroll = 0;
                 self.screen = Screen::Help;
             }
             _ => {}

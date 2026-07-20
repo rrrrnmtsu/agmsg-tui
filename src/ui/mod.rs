@@ -113,7 +113,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
             } else {
                 main_screen::render(frame, app);
             }
-            main_screen::render_help(frame);
+            main_screen::render_help(frame, app);
         }
         Screen::Main => {
             main_screen::render(frame, app);
@@ -260,13 +260,14 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("terminal");
         terminal.draw(|frame| render(frame, &app)).expect("draw");
         let snapshot = terminal.backend().to_string();
-        for needle in ["/", "X", "F", "M", "draft"] {
+        for needle in ["/", "X", "F", "M", "draft", "NAVIGATION", "COMPOSER"] {
             assert!(
                 snapshot.contains(needle),
                 "help snapshot missing {needle:?}"
             );
         }
         assert!(snapshot.contains("Main Esc=clear only | q=quit"));
+        assert!(snapshot.contains("agmsg-tui — Keybindings"));
     }
 
     #[test]
@@ -307,6 +308,14 @@ mod tests {
         // is static, but this exercises the same render path as real usage.
         app.help_return_screen = Screen::Agents;
         app.screen = Screen::Help;
+        // The AGENTS section now lives further down the right column than
+        // fits in an 80x24 popup at rest (Phase 8 redesign spreads keys one
+        // per line instead of pipe-compressing them), so scroll down first —
+        // the same `j`/PageDown handling a real user would reach for.
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE))
+            .expect("scroll help");
+        app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE))
+            .expect("scroll help");
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("terminal");
         terminal.draw(|frame| render(frame, &app)).expect("draw");
@@ -315,12 +324,11 @@ mod tests {
         let snapshot = terminal.backend().to_string();
         for needle in [
             "AGENTS",
-            "A",
-            "n new agent",
-            "R rename identity",
-            "T rename team",
-            "X/Del reset identity",
-            "L leave team",
+            "New agent",
+            "Rename identity",
+            "Rename team",
+            "Reset identity",
+            "Leave team",
         ] {
             assert!(
                 snapshot.contains(needle),

@@ -280,64 +280,187 @@ fn push_message_body(lines: &mut Vec<Line<'static>>, app: &App, message: &crate:
     }
 }
 
-pub fn render_help(frame: &mut Frame<'_>) {
-    let area = centered_rect(80, 80, frame.area());
+/// One `KEY  description` row in the help popup.
+type HelpEntry = (&'static str, &'static str);
+
+/// A titled group of [`HelpEntry`] rows, rendered with a bold header and a
+/// dim rule under it so the popup reads as distinct blocks instead of one
+/// undifferentiated wall of bindings.
+struct HelpSection {
+    title: &'static str,
+    entries: &'static [HelpEntry],
+}
+
+const HELP_LEFT: &[HelpSection] = &[
+    HelpSection {
+        title: "NAVIGATION",
+        entries: &[
+            ("Tab / S-Tab", "Focus next / previous pane"),
+            ("Ctrl+A", "Toggle audit dashboard"),
+            ("A", "Agents screen"),
+            ("?", "Toggle this help"),
+        ],
+    },
+    HelpSection {
+        title: "MAIN / ROOM",
+        entries: &[
+            ("j/k  ↑/↓", "Move selection"),
+            ("g / G", "Jump to first / latest message"),
+            ("Enter", "Open / fold message"),
+            ("x / X", "Toggle fold"),
+            ("c", "Compose message"),
+            ("r / R", "Mark read / mark team read"),
+            ("a", "Open audit dashboard"),
+            ("/  n / N", "Search, next / prev match"),
+            ("y", "Yank body to clipboard"),
+        ],
+    },
+    HelpSection {
+        title: "MEMBERS",
+        entries: &[
+            ("Enter", "Compose to member"),
+            ("I", "Member info"),
+            ("F", "Filter by member"),
+            ("M", "Mark member unread"),
+            ("Esc", "Close info popup"),
+        ],
+    },
+];
+
+const HELP_RIGHT: &[HelpSection] = &[
+    HelpSection {
+        title: "COMPOSER",
+        entries: &[
+            ("Tab / S-Tab", "Switch from / to field"),
+            ("Arrows Home/End", "Move cursor"),
+            ("Ctrl+A / E", "Cursor to start / end"),
+            ("Ctrl+W", "Delete previous word"),
+            ("Ctrl+K", "Clear draft"),
+            ("Ctrl+S", "Send message"),
+            ("Esc", "Save draft & close"),
+        ],
+    },
+    HelpSection {
+        title: "AUDIT",
+        entries: &[
+            ("h/l  ←/→", "Switch team"),
+            ("j/k  ↑/↓", "Select item"),
+            ("R / a", "Refresh audit"),
+            ("Enter", "Item detail"),
+            ("D", "Show reset command"),
+            ("M", "Mark stale unread"),
+            ("E", "Export report"),
+            ("Tab / Ctrl+A", "Back to main"),
+        ],
+    },
+    HelpSection {
+        title: "AGENTS",
+        entries: &[
+            ("Tab / t", "Switch team / identity focus"),
+            ("j/k  g/G", "Move selection"),
+            ("r", "Reload agents"),
+            ("n", "New agent"),
+            ("R", "Rename identity"),
+            ("T", "Rename team"),
+            ("X / Del", "Reset identity"),
+            ("L", "Leave team"),
+        ],
+    },
+    HelpSection {
+        title: "GENERAL",
+        entries: &[
+            ("q", "Quit agmsg-tui"),
+            ("Esc", "Close popup / clear filter"),
+            ("?", "Close this help"),
+        ],
+    },
+];
+
+/// Key label column width; descriptions start here regardless of label
+/// length, so the cyan/white boundary lines up across every row.
+const HELP_KEY_COL: usize = 17;
+
+fn flatten_help_sections(sections: &[HelpSection]) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (index, section) in sections.iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            section.title,
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            "─".repeat(section.title.len().max(6)),
+            Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM),
+        )));
+        for (key, desc) in section.entries {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{key:<HELP_KEY_COL$}"),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(*desc, Style::default().fg(Color::White)),
+            ]));
+        }
+    }
+    lines
+}
+
+pub fn render_help(frame: &mut Frame<'_>, app: &App) {
+    let area = centered_rect(88, 90, frame.area());
     frame.render_widget(Clear, area);
     let block = Block::default()
         .title(" help — Main Esc=clear only | q=quit ")
-        .borders(Borders::ALL);
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(3), Constraint::Length(1)])
+        .split(inner);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "agmsg-tui — Keybindings",
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        )))
+        .alignment(Alignment::Center),
+        rows[0],
+    );
+
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(inner);
-    let main = vec![
-        Line::from("MAIN / ROOM"),
-        Line::from("j/k move | g/G first/latest"),
-        Line::from("Tab/S-Tab focus next/prev"),
-        Line::from("Enter open/fold | c compose"),
-        Line::from("r/R read / read all"),
-        Line::from("/ search | n/N next/prev match"),
-        Line::from("y yank body | X fold/unfold"),
-        Line::from("a/Ctrl-A audit | A agents"),
-        Line::from("? help | q quit"),
-        Line::from("Esc clear / close only"),
-        Line::from("AGENTS"),
-        Line::from("Tab/t team|identity focus"),
-        Line::from("j/k/g/G move | r reload"),
-        Line::from("n new agent"),
-        Line::from("R rename identity"),
-        Line::from("T rename team"),
-        Line::from("X/Del reset identity"),
-        Line::from("L leave team | ? help"),
-    ];
-    let contexts = vec![
-        Line::from("MEMBERS"),
-        Line::from("Enter compose | I info"),
-        Line::from("F filter | M mark unread"),
-        Line::from("Esc close info popup"),
-        Line::from("COMPOSER"),
-        Line::from("Tab/S-Tab from/to | arrows/Home/End edit"),
-        Line::from("Ctrl-A/E/W edit | Ctrl-K clear draft"),
-        Line::from("Ctrl-S send | Esc save draft"),
-        Line::from("AUDIT"),
-        Line::from("R refresh | h/l team | j/k select"),
-        Line::from("Enter detail | D reset cmd"),
-        Line::from("M mark unread | E export"),
-        Line::from("Tab/Ctrl-A main | POPUP Esc/Enter/q close"),
-    ];
+        .split(rows[1]);
+
+    let left_lines = flatten_help_sections(HELP_LEFT);
+    let right_lines = flatten_help_sections(HELP_RIGHT);
+    let content_len = left_lines.len().max(right_lines.len()) as u16;
+
+    // Render-time clamp only — `help_scroll` itself is unbounded above so
+    // key handling never needs to know popup geometry, only the paint step
+    // does.
+    let max_scroll = content_len.saturating_sub(columns[0].height);
+    let scroll = app.help_scroll.min(max_scroll);
+
+    frame.render_widget(Paragraph::new(left_lines).scroll((scroll, 0)), columns[0]);
+    frame.render_widget(Paragraph::new(right_lines).scroll((scroll, 0)), columns[1]);
+
+    let footer_text = if content_len > rows[1].height {
+        "Esc/? close  ·  j/k or ↑/↓ to scroll"
+    } else {
+        "Esc/? close"
+    };
     frame.render_widget(
-        Paragraph::new(main)
-            .alignment(Alignment::Left)
-            .wrap(Wrap { trim: false }),
-        columns[0],
-    );
-    frame.render_widget(
-        Paragraph::new(contexts)
-            .alignment(Alignment::Left)
-            .wrap(Wrap { trim: false }),
-        columns[1],
+        Paragraph::new(Line::from(Span::styled(
+            footer_text,
+            Style::default().fg(Color::DarkGray),
+        )))
+        .alignment(Alignment::Center),
+        rows[2],
     );
 }
 
