@@ -1,46 +1,5 @@
 # Error log
 
-## 2026-07-20: tokio interval の Clippy 指摘
-
-- Command: `cargo clippy --offline -- -D warnings`
-- Error: audit auto-refresh 判定の nested `if` が `collapsible_if`。
-- Cause: interval tick と Audit screen 判定を分けていた。
-- Fix: 2条件を単一 `if` に統合。
-
-## 2026-07-20: Audit 大表示後の snapshot assertion 不一致
-
-- Command: `cargo test --offline`
-- Error: `ui::tests::audit_renders_at_80_by_24` が旧 `TOTAL 83/100` 文言を期待。
-- Cause: total score を3行の大表示に変更したため。
-- Fix: `/100`、`10 AXES`、`PAIR MATRIX`、`ACTIONS` の領域単位 assertion に更新。
-
-## 2026-07-20: Phase 2 統合後の rustfmt 差分
-
-- Command: `cargo fmt -- --check`
-- Error: `app.rs` と `main.rs` に formatter 差分。
-- Cause: 並行変更統合後の改行・import順。
-- Fix: `cargo fmt` を適用してから品質ゲートを再実行する。
-
-## 2026-07-20: Phase 2 パッチ適用とテスト列挙の入力ミス
-
-- Command: `apply_patch` / `rg` による作業確認
-- Error: 一括パッチの hunk 境界不正、および test attribute 検索の正規表現不正。
-- Cause: 複数ファイルの patch 区切りと bracket escape の誤り。
-- Fix: ファイル単位の patch と `cargo test -- --list` に切り替えた。ソース変更前の失敗で機能影響なし。
-
-## 2026-07-20: Phase 2 初回 cargo check の参照型不一致
-
-- Command: `cargo check --offline`
-- Error: pair matrix 描画の `&String` / `String` 比較で `E0277`
-- Cause: 可視列が `Vec<&String>` のため iterator item が二重参照になっていた。
-- Fix: 比較時に一段だけ dereference するよう修正。
-
-## 2026-07-20: Phase 2 初回 clippy の needless borrow
-
-- Command: `cargo clippy --offline -- -D warnings`
-- Error: `exec.rs` の `&Path` をさらに参照していた。
-- Fix: `ensure_script_exists(script_path)` へ修正。
-
 ## 2026-07-20: 指定リポジトリパスの初期化失敗
 
 - Command: `cargo init --bin /Users/remma/dev/agmsg-tui`

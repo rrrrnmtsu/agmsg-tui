@@ -9,9 +9,6 @@ use serde::Deserialize;
 use serde_json::Value;
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
-pub const ANALYTICS_WINDOW_DAYS: u32 = 30;
-pub const STALE_UNREAD_DAYS: u32 = 3;
-pub const PAIR_ASYMMETRY_TOLERANCE: f64 = 0.20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
@@ -41,48 +38,6 @@ pub struct MemberSummary {
 pub struct HistoryPage {
     pub messages: Vec<Message>,
     pub has_more: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PairMatrix {
-    pub team: String,
-    pub agents: Vec<String>,
-    pub counts: BTreeMap<(String, String), usize>,
-}
-
-impl PairMatrix {
-    pub fn count(&self, from: &str, to: &str) -> usize {
-        self.counts
-            .get(&(from.to_owned(), to.to_owned()))
-            .copied()
-            .unwrap_or_default()
-    }
-
-    pub fn is_asymmetric(&self, from: &str, to: &str) -> bool {
-        if from == to {
-            return false;
-        }
-        let forward = self.count(from, to);
-        let reverse = self.count(to, from);
-        let maximum = forward.max(reverse);
-        maximum > 0 && forward.abs_diff(reverse) as f64 / maximum as f64 > PAIR_ASYMMETRY_TOLERANCE
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ZombieIdentity {
-    pub team: String,
-    pub agent: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StaleUnread {
-    pub id: i64,
-    pub team: String,
-    pub from_agent: String,
-    pub to_agent: String,
-    pub body: String,
-    pub created_at: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -282,98 +237,6 @@ impl Database {
                 map_message,
             )
             .optional()?)
-    }
-
-    pub fn pair_matrices(&self, window_days: u32) -> Result<Vec<PairMatrix>> {
-        let connection = self.connect()?;
-        let window = format!("-{window_days} days");
-        let mut statement = connection.prepare(
-            "SELECT team, from_agent, to_agent, COUNT(*)
-             FROM messages
-             WHERE created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)
-             GROUP BY team, from_agent, to_agent
-             ORDER BY team, from_agent, to_agent",
-        )?;
-        let rows = statement.query_map([window], |row| {
-            let count: i64 = row.get(3)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                usize::try_from(count).unwrap_or_default(),
-            ))
-        })?;
-
-        let mut matrices = BTreeMap::<String, PairMatrix>::new();
-        for row in rows {
-            let (team, from, to, count) = row?;
-            let matrix = matrices.entry(team.clone()).or_insert_with(|| PairMatrix {
-                team,
-                agents: Vec::new(),
-                counts: BTreeMap::new(),
-            });
-            matrix.agents.push(from.clone());
-            matrix.agents.push(to.clone());
-            matrix.counts.insert((from, to), count);
-        }
-        for matrix in matrices.values_mut() {
-            matrix.agents.sort();
-            matrix.agents.dedup();
-        }
-        Ok(matrices.into_values().collect())
-    }
-
-    pub fn zombie_identities(
-        &self,
-        teams_dir: &Path,
-        window_days: u32,
-    ) -> Result<Vec<ZombieIdentity>> {
-        let connection = self.connect()?;
-        let window = format!("-{window_days} days");
-        let mut statement = connection.prepare(
-            "SELECT COUNT(*) FROM messages
-             WHERE team = ?1 AND (from_agent = ?2 OR to_agent = ?2)
-               AND created_at > datetime('now', ?3)",
-        )?;
-        let mut zombies = Vec::new();
-        for team in self.team_names(teams_dir)? {
-            for agent in Self::load_roster(teams_dir, &team)? {
-                let count: i64 =
-                    statement.query_row(params![team, agent, window], |row| row.get(0))?;
-                if count == 0 {
-                    zombies.push(ZombieIdentity {
-                        team: team.clone(),
-                        agent,
-                    });
-                }
-            }
-        }
-        Ok(zombies)
-    }
-
-    pub fn stale_unreads(&self, stale_days: u32) -> Result<Vec<StaleUnread>> {
-        let connection = self.connect()?;
-        let window = format!("-{stale_days} days");
-        let mut statement = connection.prepare(
-            "SELECT id, team, from_agent, to_agent, body, created_at
-             FROM messages
-             WHERE read_at IS NULL
-               AND created_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)
-             ORDER BY created_at ASC, id ASC
-             LIMIT 200",
-        )?;
-        Ok(statement
-            .query_map([window], |row| {
-                Ok(StaleUnread {
-                    id: row.get(0)?,
-                    team: row.get(1)?,
-                    from_agent: row.get(2)?,
-                    to_agent: row.get(3)?,
-                    body: row.get(4)?,
-                    created_at: row.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }
 
