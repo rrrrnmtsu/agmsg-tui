@@ -21,6 +21,20 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     render_room(frame, app, layout.room);
     render_resize_handle(frame, &layout);
 
+    // The burst banner outranks the regular status line for its 3s window —
+    // it's the one alert that must stay visible even if a mark-read or send
+    // completes underneath it, so callers don't miss a message flood.
+    if let Some((text, until)) = &app.burst_alert
+        && std::time::Instant::now() < *until
+    {
+        frame.render_widget(
+            Paragraph::new(text.as_str())
+                .style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+            layout.status,
+        );
+        return;
+    }
+
     let status_style = if app.status.is_error {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
     } else if app.status.text.starts_with('⚠') {
@@ -298,6 +312,8 @@ const HELP_LEFT: &[HelpSection] = &[
             ("Tab / S-Tab", "Focus next / previous pane"),
             ("Ctrl+A", "Toggle audit dashboard"),
             ("A", "Agents screen"),
+            ("Ctrl+N", "Notification settings"),
+            ("Ctrl+B", "Mute / unmute terminal bell"),
             ("?", "Toggle this help"),
         ],
     },
@@ -364,6 +380,15 @@ const HELP_RIGHT: &[HelpSection] = &[
             ("T", "Rename team"),
             ("X / Del", "Reset identity"),
             ("L", "Leave team"),
+        ],
+    },
+    HelpSection {
+        title: "NOTIFICATIONS",
+        entries: &[
+            ("Ctrl+N", "Open settings popup"),
+            ("j/k  ↑/↓", "Move selection"),
+            ("Enter / Space", "Toggle setting"),
+            ("Esc", "Close popup"),
         ],
     },
     HelpSection {

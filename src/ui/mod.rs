@@ -2,6 +2,7 @@ mod audit;
 mod agents;
 mod composer;
 mod main_screen;
+mod notification_settings;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -118,6 +119,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         Screen::Main => {
             main_screen::render(frame, app);
             main_screen::render_member_info(frame, app);
+            notification_settings::render(frame, app);
         }
     }
 }

@@ -22,6 +22,7 @@ use agmsg_tui::clipboard;
 use agmsg_tui::config::{Cli, Paths};
 use agmsg_tui::exec::CommandResult;
 use agmsg_tui::exec::ScriptRunner;
+use agmsg_tui::notify::{NotificationSink, PendingNotification, emit_bell};
 use agmsg_tui::poll::LivePoller;
 use agmsg_tui::ui;
 
@@ -74,11 +75,15 @@ async fn run_tui(
         interval_at(Instant::now() + AUDIT_REFRESH_PERIOD, AUDIT_REFRESH_PERIOD);
     audit_refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut needs_draw = true;
+    let mut notify_sink = NotificationSink::new();
 
     loop {
         if needs_draw {
             terminal.draw(|frame| ui::render(frame, app))?;
             needs_draw = false;
+            if app.notify_settings.title {
+                let _ = notify_sink.set_title_if_changed(app.total_unread());
+            }
         }
 
         while let Ok(result) = audit_rx.try_recv() {
@@ -124,6 +129,16 @@ async fn run_tui(
                 if let Err(error) = app.receive_new_messages(messages) {
                     app.set_error(&error);
                 }
+                for note in app.drain_pending_notifications() {
+                    match note {
+                        PendingNotification::Bell => {
+                            let _ = emit_bell();
+                        }
+                        PendingNotification::Desktop { from, body } => {
+                            let _ = notify_sink.emit_osc9(&from, &body);
+                        }
+                    }
+                }
                 needs_draw = true;
             }
             Ok(_) => {}
@@ -131,6 +146,18 @@ async fn run_tui(
                 app.set_error(&error);
                 needs_draw = true;
             }
+        }
+
+        // The burst banner has no user-driven close key, so it needs its own
+        // expiry check here — otherwise it'd sit on screen past its 3s
+        // window until some unrelated key/message happened to force a redraw.
+        if app
+            .burst_alert
+            .as_ref()
+            .is_some_and(|(_, until)| std::time::Instant::now() >= *until)
+        {
+            app.burst_alert = None;
+            needs_draw = true;
         }
 
         if timeout(Duration::from_millis(1), audit_refresh.tick())

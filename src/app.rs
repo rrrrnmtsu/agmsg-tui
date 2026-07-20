@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use crossterm::event::{
@@ -19,6 +20,9 @@ use crate::db::{
     Message, PairMatrix, STALE_UNREAD_DAYS, StaleUnread, TeamSummary, ZombieIdentity,
 };
 use crate::exec::{CommandResult, reset_command_display};
+use crate::notify::{
+    BURST_ALERT_DURATION, BurstTracker, NOTIFY_SETTING_COUNT, NotifySettings, PendingNotification,
+};
 use crate::ui::{MouseTarget, SIDEBAR_DEFAULT_PCT, compute_layout, hit_test, resize_pct_from_column};
 
 const HISTORY_PAGE_SIZE: usize = 200;
@@ -231,6 +235,23 @@ pub struct App {
     pub agent_modal: Option<AgentModal>,
     /// self rename後にbridge再起動が必要なことを画面ヘッダへ残す。
     pub agent_restart_needed: Option<String>,
+    /// Bell/desktop/title/burst toggles. `bell` is also the `Ctrl+B` mute
+    /// target — see `notify::NotifySettings` doc comment.
+    pub notify_settings: NotifySettings,
+    /// Rolling 60s arrival counter feeding the burst banner; lives on `App`
+    /// (not `NotificationSink`) because burst state gates whether BEL/OSC 9
+    /// fire at all, which `receive_new_messages` needs to decide.
+    pub burst_tracker: BurstTracker,
+    /// `(banner text, hide-after)`; render-time compares `hide-after` against
+    /// `Instant::now()` so nothing has to explicitly clear this on expiry.
+    pub burst_alert: Option<(String, Instant)>,
+    /// BEL/OSC 9 events `receive_new_messages` decided to fire, drained by
+    /// `main.rs` each loop tick — keeps `App` itself IO-free (see
+    /// `notify::PendingNotification` doc comment).
+    pub pending_notifications: Vec<PendingNotification>,
+    /// `Ctrl+N` settings popup; `Some(index)` is the highlighted row, `None`
+    /// closed.
+    pub notify_popup: Option<usize>,
 }
 
 impl App {
@@ -283,6 +304,11 @@ impl App {
             agent_focus: AgentFocus::Identities,
             agent_modal: None,
             agent_restart_needed: None,
+            notify_settings: NotifySettings::default(),
+            burst_tracker: BurstTracker::new(),
+            burst_alert: None,
+            pending_notifications: Vec::new(),
+            notify_popup: None,
         };
         app.reload_selected_team()?;
         Ok(app)
@@ -426,14 +452,24 @@ impl App {
         let was_following = self.messages.is_empty()
             || self.selected_message == self.messages.len().saturating_sub(1);
         let selected_team = self.selected_team_name().map(str::to_owned);
+        let mut relevant_count = 0usize;
+        let mut latest_relevant: Option<Message> = None;
         for message in &messages {
-            if selected_team.as_deref() == Some(message.team.as_str())
+            let matches_selected_team = selected_team.as_deref() == Some(message.team.as_str());
+            if matches_selected_team
                 && !self
                     .messages
                     .iter()
                     .any(|existing| existing.id == message.id)
             {
                 self.messages.push(message.clone());
+            }
+            // Only the currently selected team's unread traffic should ring/
+            // pop a notification — otherwise every background team's chatter
+            // would fire alerts the user isn't looking at.
+            if matches_selected_team && message.read_at.is_none() {
+                relevant_count += 1;
+                latest_relevant = Some(message.clone());
             }
         }
         self.messages.sort_by_key(|message| message.id);
@@ -446,7 +482,62 @@ impl App {
             text: format!("{} new message(s)", messages.len()),
             is_error: false,
         };
+        self.notify_for_arrivals(relevant_count, latest_relevant, Instant::now());
         Ok(())
+    }
+
+    /// Splits burst-detection and BEL/OSC 9 dispatch out of
+    /// `receive_new_messages` so the notification decision (pure, testable
+    /// via `pending_notifications`/`burst_alert` assertions) isn't tangled
+    /// with the DB refresh calls above it.
+    fn notify_for_arrivals(
+        &mut self,
+        relevant_count: usize,
+        latest_relevant: Option<Message>,
+        now: Instant,
+    ) {
+        if relevant_count == 0 {
+            return;
+        }
+        if self.notify_settings.burst_alert
+            && let Some(total) = self.burst_tracker.record(relevant_count, now)
+        {
+            self.burst_alert = Some((
+                format!("⚠ burst: {total} msgs/1min"),
+                now + BURST_ALERT_DURATION,
+            ));
+        }
+        // Spam suppression: while the burst banner is showing, individual
+        // BEL/OSC 9 pops would just pile on top of the alert that already
+        // told the user "a lot just happened".
+        if self.is_burst_active(now) {
+            return;
+        }
+        if self.notify_settings.bell {
+            self.pending_notifications.push(PendingNotification::Bell);
+        }
+        if self.notify_settings.desktop
+            && let Some(message) = latest_relevant
+        {
+            self.pending_notifications.push(PendingNotification::Desktop {
+                from: message.from_agent,
+                body: message.body,
+            });
+        }
+    }
+
+    /// `true` while the burst banner set by `notify_for_arrivals` is still
+    /// within its display window.
+    pub fn is_burst_active(&self, now: Instant) -> bool {
+        self.burst_alert
+            .as_ref()
+            .is_some_and(|(_, until)| now < *until)
+    }
+
+    /// Drains BEL/OSC 9 events queued by `receive_new_messages` for `main.rs`
+    /// to actually write to stdout.
+    pub fn drain_pending_notifications(&mut self) -> Vec<PendingNotification> {
+        std::mem::take(&mut self.pending_notifications)
     }
 
     pub fn complete_send(&mut self, result: &CommandResult) -> Result<()> {
@@ -607,6 +698,12 @@ impl App {
     }
 
     fn handle_main_key(&mut self, key: KeyEvent) -> Result<AppAction> {
+        // Modal: the notification settings popup swallows everything except
+        // its own nav/close keys, same shape as the MEMBER info popup below.
+        if self.notify_popup.is_some() {
+            self.handle_notify_popup_key(key);
+            return Ok(AppAction::None);
+        }
         // Modal: the MEMBER info popup swallows everything except its own
         // close keys, same as the audit detail popup does in handle_audit_key.
         if self.member_info.is_some() {
@@ -620,6 +717,22 @@ impl App {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('a') {
             return self.open_audit();
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('b') {
+            self.notify_settings.bell = !self.notify_settings.bell;
+            self.status = StatusLine {
+                text: if self.notify_settings.bell {
+                    "terminal bell unmuted".to_owned()
+                } else {
+                    "terminal bell muted".to_owned()
+                },
+                is_error: false,
+            };
+            return Ok(AppAction::None);
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
+            self.notify_popup = Some(0);
+            return Ok(AppAction::None);
         }
         if key.code == KeyCode::Esc {
             if self.search_query.is_some() {
@@ -670,6 +783,26 @@ impl App {
             _ => {}
         }
         Ok(AppAction::None)
+    }
+
+    /// `Ctrl+N` popup: `j/k` move the highlighted row, `Enter`/`Space` toggle
+    /// it, `Esc` closes. No `AppAction` ever comes out of here — like mouse
+    /// handling, this only flips in-memory flags, no subprocess involved.
+    fn handle_notify_popup_key(&mut self, key: KeyEvent) {
+        let Some(selected) = self.notify_popup else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.notify_popup = None,
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.notify_popup = Some((selected + 1).min(NOTIFY_SETTING_COUNT - 1));
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.notify_popup = Some(selected.saturating_sub(1));
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => self.notify_settings.toggle(selected),
+            _ => {}
+        }
     }
 
     fn open_agents(&mut self) {
@@ -2048,7 +2181,9 @@ mod tests {
     use super::{App, AppAction, BodySizeLevel, ComposerState, Focus, InputMode, Screen};
     use crate::agents::{AgentFocus, AgentModal, AgentOperation};
     use crate::config::Paths;
+    use crate::db::Message;
     use crate::exec::CommandResult;
+    use crate::notify::PendingNotification;
 
     fn fixture_app_with_messages(rows: &[(&str, &str, &str)]) -> (TempDir, App) {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -2565,5 +2700,108 @@ mod tests {
         .expect("reset no-op completion");
         assert_eq!(app.status.text, "⚠ No registrations removed.");
         assert!(!app.status.is_error);
+    }
+
+    fn unread_message(id: i64, from: &str) -> Message {
+        Message {
+            id,
+            team: "ops".to_owned(),
+            from_agent: from.to_owned(),
+            to_agent: "claude-main".to_owned(),
+            body: format!("ping {id}"),
+            created_at: "2026-01-01T01:00:00Z".to_owned(),
+            read_at: None,
+        }
+    }
+
+    #[test]
+    fn new_unread_message_for_selected_team_queues_bell_and_desktop_notification() {
+        let (_temp, mut app) = fixture_app();
+        app.receive_new_messages(vec![unread_message(1, "codex-worker")])
+            .expect("receive");
+        let queued = app.drain_pending_notifications();
+        assert_eq!(
+            queued,
+            vec![
+                PendingNotification::Bell,
+                PendingNotification::Desktop {
+                    from: "codex-worker".to_owned(),
+                    body: "ping 1".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn muted_bell_setting_suppresses_only_the_bell_notification() {
+        let (_temp, mut app) = fixture_app();
+        app.notify_settings.bell = false;
+        app.receive_new_messages(vec![unread_message(1, "codex-worker")])
+            .expect("receive");
+        let queued = app.drain_pending_notifications();
+        assert_eq!(
+            queued,
+            vec![PendingNotification::Desktop {
+                from: "codex-worker".to_owned(),
+                body: "ping 1".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn ctrl_b_toggles_bell_mute_and_reports_status() {
+        let (_temp, mut app) = fixture_app();
+        assert!(app.notify_settings.bell);
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL))
+            .expect("mute");
+        assert!(!app.notify_settings.bell);
+        assert_eq!(app.status.text, "terminal bell muted");
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL))
+            .expect("unmute");
+        assert!(app.notify_settings.bell);
+        assert_eq!(app.status.text, "terminal bell unmuted");
+    }
+
+    #[test]
+    fn ctrl_n_opens_popup_and_enter_toggles_selected_row() {
+        let (_temp, mut app) = fixture_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL))
+            .expect("open popup");
+        assert_eq!(app.notify_popup, Some(0));
+        assert!(app.notify_settings.desktop);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
+            .expect("move down");
+        assert_eq!(app.notify_popup, Some(1));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .expect("toggle desktop row");
+        assert!(!app.notify_settings.desktop);
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .expect("close popup");
+        assert_eq!(app.notify_popup, None);
+    }
+
+    #[test]
+    fn burst_of_messages_sets_alert_and_suppresses_bell_and_desktop() {
+        let (_temp, mut app) = fixture_app();
+        let now = std::time::Instant::now();
+        let flood: Vec<Message> = (1..=25)
+            .map(|id| unread_message(id, "codex-worker"))
+            .collect();
+        app.notify_for_arrivals(flood.len(), flood.last().cloned(), now);
+        assert!(app.burst_alert.is_some());
+        assert!(app.is_burst_active(now));
+        assert!(app.drain_pending_notifications().is_empty());
+    }
+
+    #[test]
+    fn burst_alert_expires_after_its_display_window() {
+        let (_temp, mut app) = fixture_app();
+        let now = std::time::Instant::now();
+        app.notify_for_arrivals(25, Some(unread_message(1, "codex-worker")), now);
+        assert!(app.is_burst_active(now));
+        let later = now + crate::notify::BURST_ALERT_DURATION + std::time::Duration::from_secs(1);
+        assert!(!app.is_burst_active(later));
     }
 }
