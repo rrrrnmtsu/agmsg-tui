@@ -760,6 +760,16 @@ impl App {
             KeyCode::Enter => self.activate_selection()?,
             KeyCode::Char('c') => self.open_composer()?,
             KeyCode::Char('r') => return self.mark_selected_action(),
+            // Guarded arms must precede the plain 'n'/'R' ones below: with
+            // MEMBER pane focus these are agents-adjacent actions (Phase
+            // 8.5), everywhere else they keep their Phase 1-7 meaning
+            // (search-next / mark-team-read).
+            KeyCode::Char('n') if self.focus == Focus::Members => {
+                self.open_agents_spawn_from_members();
+            }
+            KeyCode::Char('R') if self.focus == Focus::Members => {
+                self.open_agents_rename_from_members();
+            }
             KeyCode::Char('R') => return self.mark_team_action(),
             KeyCode::Char('a') => return self.open_audit(),
             KeyCode::Char('A') => self.open_agents(),
@@ -813,6 +823,90 @@ impl App {
         }
     }
 
+    /// Shared by the Agents screen `n` handler and the Phase 8.5 MEMBER-pane
+    /// `n` shortcut — both just need a default team index to seed the wizard.
+    fn open_spawn_modal(&mut self, team_index: usize) {
+        self.agent_modal = Some(AgentModal::Spawn(SpawnModalState::new(team_index)));
+    }
+
+    /// Shared by the Agents screen `R` handler and the Phase 8.5 MEMBER-pane
+    /// `R` shortcut — both just need a resolved rename target.
+    fn open_rename_modal(&mut self, target: AgentIdentitySummary) {
+        let self_rename = self.current_identity.as_deref() == Some(&target.name);
+        self.agent_modal = Some(AgentModal::Rename {
+            target,
+            input: String::new(),
+            confirming: false,
+            self_rename,
+        });
+    }
+
+    /// Phase 8.5: `n` from the MEMBER pane opens the same spawn wizard as
+    /// the Agents screen, defaulting the team to whatever team the MEMBER
+    /// pane is currently showing (falls back to the prior agents-screen team
+    /// if the MEMBER-pane team has no agent-inventory entry yet, e.g. a
+    /// brand new team dir). No member needs to be selected — only the team
+    /// default is required.
+    fn open_agents_spawn_from_members(&mut self) {
+        self.screen = Screen::Agents;
+        self.agent_modal = None;
+        if let Err(error) = self.reload_agents() {
+            self.set_error(&error);
+            return;
+        }
+        self.agent_focus = AgentFocus::Teams;
+        let team_index = self
+            .selected_team_name()
+            .and_then(|name| self.agent_teams.iter().position(|team| team.name == name))
+            .unwrap_or(self.agent_team_index);
+        self.agent_team_index = team_index;
+        self.open_spawn_modal(team_index);
+    }
+
+    /// Phase 8.5: `R` from the MEMBER pane opens the same rename modal as
+    /// the Agents screen `R` handler, pre-resolved to the currently
+    /// selected member (matched by name within the MEMBER pane's team).
+    /// No-op if no member is selected or the member isn't a known agent
+    /// identity (e.g. a human/legacy sender with no team/config.json entry).
+    fn open_agents_rename_from_members(&mut self) {
+        let Some(member) = self.members.get(self.selected_member).cloned() else {
+            return;
+        };
+        self.screen = Screen::Agents;
+        self.agent_modal = None;
+        if let Err(error) = self.reload_agents() {
+            self.set_error(&error);
+            return;
+        }
+        let Some(team_name) = self.selected_team_name().map(str::to_owned) else {
+            return;
+        };
+        let Some(team_index) = self.agent_teams.iter().position(|team| team.name == team_name)
+        else {
+            self.status = StatusLine {
+                text: "team情報が見つかりません".to_owned(),
+                is_error: true,
+            };
+            return;
+        };
+        self.agent_team_index = team_index;
+        self.agent_focus = AgentFocus::Identities;
+        let Some(identity_index) = self.agent_teams[team_index]
+            .identities
+            .iter()
+            .position(|identity| identity.name == member.name)
+        else {
+            self.status = StatusLine {
+                text: format!("{} はagent identityとして未登録です", member.name),
+                is_error: true,
+            };
+            return;
+        };
+        self.agent_identity_index = identity_index;
+        let target = self.agent_teams[team_index].identities[identity_index].clone();
+        self.open_rename_modal(target);
+    }
+
     fn handle_agents_key(&mut self, key: KeyEvent) -> Result<AppAction> {
         if self.agent_modal.is_some() {
             return self.handle_agent_modal_key(key);
@@ -846,19 +940,11 @@ impl App {
                 }
             }
             KeyCode::Char('n') => {
-                self.agent_modal = Some(AgentModal::Spawn(SpawnModalState::new(
-                    self.agent_team_index,
-                )));
+                self.open_spawn_modal(self.agent_team_index);
             }
             KeyCode::Char('R') if self.agent_focus == AgentFocus::Identities => {
                 if let Some(target) = self.selected_agent_identity().cloned() {
-                    let self_rename = self.current_identity.as_deref() == Some(&target.name);
-                    self.agent_modal = Some(AgentModal::Rename {
-                        target,
-                        input: String::new(),
-                        confirming: false,
-                        self_rename,
-                    });
+                    self.open_rename_modal(target);
                 }
             }
             KeyCode::Char('T') if self.agent_focus == AgentFocus::Teams => {
@@ -2512,6 +2598,51 @@ mod tests {
         assert_eq!(app.screen, Screen::Main);
         assert_eq!(app.focus, Focus::Members);
         assert_eq!(app.selected_member, 1);
+    }
+
+    #[test]
+    fn members_pane_n_opens_spawn_wizard_with_team_default() {
+        let (_temp, mut app) = fixture_app();
+        app.focus = Focus::Members;
+        assert!(app.agent_teams.is_empty(), "inventory must be lazy");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
+            .expect("open spawn wizard from members pane");
+
+        assert_eq!(app.screen, Screen::Agents);
+        match &app.agent_modal {
+            Some(AgentModal::Spawn(state)) => {
+                assert_eq!(state.team_index, app.agent_team_index);
+                assert_eq!(app.agent_teams[state.team_index].name, "ops");
+            }
+            other => panic!("expected spawn modal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn members_pane_r_opens_rename_modal_for_selected_member() {
+        let (_temp, mut app) = fixture_app();
+        app.focus = Focus::Members;
+        app.selected_member = 0;
+        let expected_name = app.members[0].name.clone();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE))
+            .expect("open rename modal from members pane");
+
+        assert_eq!(app.screen, Screen::Agents);
+        match &app.agent_modal {
+            Some(AgentModal::Rename {
+                target,
+                input,
+                confirming,
+                ..
+            }) => {
+                assert_eq!(target.name, expected_name);
+                assert!(input.is_empty());
+                assert!(!confirming);
+            }
+            other => panic!("expected rename modal, got {other:?}"),
+        }
     }
 
     #[test]

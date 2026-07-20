@@ -338,6 +338,8 @@ const HELP_LEFT: &[HelpSection] = &[
             ("I", "Member info"),
             ("F", "Filter by member"),
             ("M", "Mark member unread"),
+            ("n", "New agent (team default)"),
+            ("R", "Rename selected member"),
             ("Esc", "Close info popup"),
         ],
     },
