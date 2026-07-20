@@ -334,9 +334,17 @@ pub fn render_member_info(frame: &mut Frame<'_>, app: &App) {
 /// Prepends a 2-space indent span without collapsing the syntax-highlighted
 /// spans that follow it into one flat string.
 fn indent_line(line: Line<'static>) -> Line<'static> {
-    let mut spans = vec![Span::raw("  ")];
-    spans.extend(line.spans);
-    Line::from(spans)
+    // Preserve alignment/style: the code-block language badge (highlight.rs)
+    // relies on `Line::right_aligned()` surviving this wrap, otherwise it'd
+    // silently fall back to left-aligned once indented.
+    let Line { spans, style, alignment } = line;
+    let mut new_spans = vec![Span::raw("  ")];
+    new_spans.extend(spans);
+    let mut out = Line::from(new_spans).style(style);
+    if let Some(alignment) = alignment {
+        out = out.alignment(alignment);
+    }
+    out
 }
 
 pub(super) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {

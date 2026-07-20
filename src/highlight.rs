@@ -15,6 +15,17 @@ use syntect::util::LinesWithEndings;
 
 const THEME_NAME: &str = "base16-ocean.dark";
 
+// Phase 5 visual-strengthening palette. Kept as named consts (not theme
+// lookups) because syntect themes describe token colors, not chrome like
+// gutters/badges — there's no "gutter background" concept to borrow from
+// `theme()` here.
+const CODE_BG: Color = Color::Rgb(30, 30, 46);
+const CODE_BAR_COLOR: Color = Color::Cyan;
+const LABEL_BG: Color = Color::Rgb(180, 180, 50);
+const LABEL_FG: Color = Color::Black;
+const INLINE_CODE_BG: Color = Color::Rgb(50, 50, 60);
+const LINE_NUMBER_THRESHOLD: usize = 5;
+
 fn syntax_set() -> &'static SyntaxSet {
     static SET: OnceLock<SyntaxSet> = OnceLock::new();
     SET.get_or_init(SyntaxSet::load_defaults_newlines)
@@ -61,10 +72,16 @@ fn syn_to_ratatui_color(color: syntect::highlighting::Color) -> Color {
     Color::Rgb(color.r, color.g, color.b)
 }
 
-/// Highlights one fenced code block's contents (no ``` fences) with syntect,
-/// returning one ratatui `Line` per source line.
-fn highlight_code_block(lang: &str, code: &str) -> Vec<Line<'static>> {
-    let syntax = syntax_for_token(lang);
+/// Best-effort language detection for unlabeled fences (bare ```` ``` ````
+/// with no lang tag), keyed off syntect's own first-line heuristics (shebangs,
+/// `-*- Mode: X -*-` comments, XML doctype, etc).
+fn detect_language(first_line: &str) -> Option<&'static SyntaxReference> {
+    syntax_set().find_syntax_by_first_line(first_line)
+}
+
+/// Tokenizes code with syntect, returning per-line spans (no chrome yet —
+/// background/bar/numbers are layered on by `decorate_code_block`).
+fn tokenize_code_lines(syntax: &'static SyntaxReference, code: &str) -> Vec<Vec<Span<'static>>> {
     let mut highlighter = HighlightLines::new(syntax, theme());
     let set = syntax_set();
     let mut lines = Vec::new();
@@ -80,12 +97,78 @@ fn highlight_code_block(lang: &str, code: &str) -> Vec<Line<'static>> {
                 Span::styled(text, Style::default().fg(syn_to_ratatui_color(style.foreground)))
             })
             .collect();
-        lines.push(Line::from(spans));
+        lines.push(spans);
     }
     if lines.is_empty() {
-        lines.push(Line::from(""));
+        lines.push(vec![Span::raw(String::new())]);
     }
     lines
+}
+
+/// Untokenized fallback for `[plain]` blocks (no lang tag, no first-line
+/// match) — one raw span per line, still gets the bg/bar/number treatment.
+fn plain_code_lines(code: &str) -> Vec<Vec<Span<'static>>> {
+    let mut lines: Vec<Vec<Span<'static>>> =
+        code.lines().map(|line| vec![Span::raw(line.to_owned())]).collect();
+    if lines.is_empty() {
+        lines.push(vec![Span::raw(String::new())]);
+    }
+    lines
+}
+
+/// Layers the Phase 5 "this is a code block" chrome on top of already-
+/// tokenized (or plain) line spans: dark navy background on every line, a
+/// cyan left-edge bar, a right-aligned `[lang]` badge above the first line,
+/// and dim right-aligned line numbers once the block is long enough that
+/// losing your place while scrolling is a real risk (>5 lines).
+fn decorate_code_block(token_lines: Vec<Vec<Span<'static>>>, label: &str) -> Vec<Line<'static>> {
+    let show_numbers = token_lines.len() > LINE_NUMBER_THRESHOLD;
+    let bar = || Span::styled("▊", Style::default().fg(CODE_BAR_COLOR).bg(CODE_BG));
+
+    let mut out = Vec::with_capacity(token_lines.len() + 1);
+    out.push(
+        Line::from(Span::styled(
+            format!(" {label} "),
+            Style::default().bg(LABEL_BG).fg(LABEL_FG).add_modifier(Modifier::BOLD),
+        ))
+        .right_aligned(),
+    );
+    for (idx, spans) in token_lines.into_iter().enumerate() {
+        let mut line_spans = vec![bar()];
+        if show_numbers {
+            line_spans.push(Span::styled(
+                format!("{:>3} │ ", idx + 1),
+                Style::default().fg(Color::DarkGray).bg(CODE_BG),
+            ));
+        }
+        line_spans.extend(spans.into_iter().map(|span| {
+            let mut style = span.style;
+            style.bg = Some(CODE_BG);
+            Span::styled(span.content, style)
+        }));
+        out.push(Line::from(line_spans).style(Style::default().bg(CODE_BG)));
+    }
+    out
+}
+
+/// Highlights one fenced code block's contents (no ``` fences) with syntect
+/// and wraps the result in the Phase 5 code-block chrome. `lang` is the raw
+/// text after the opening ```` ``` ```` — empty when the fence has no tag, in
+/// which case we try `detect_language` on the first content line before
+/// giving up and rendering untokenized `[plain]`.
+fn highlight_code_block(lang: &str, code: &str) -> Vec<Line<'static>> {
+    let trimmed_lang = lang.trim();
+    let (label, token_lines) = if trimmed_lang.is_empty() {
+        let first_content_line = code.lines().next().unwrap_or("");
+        match detect_language(first_content_line) {
+            Some(syntax) => (format!("[{}] (auto)", syntax.name), tokenize_code_lines(syntax, code)),
+            None => ("[plain]".to_owned(), plain_code_lines(code)),
+        }
+    } else {
+        let syntax = syntax_for_token(trimmed_lang);
+        (format!("[{trimmed_lang}]"), tokenize_code_lines(syntax, code))
+    };
+    decorate_code_block(token_lines, &label)
 }
 
 /// Parses a message body into ratatui `Line`s: fenced code blocks get full
@@ -160,12 +243,34 @@ fn highlight_plain_line(line: &str) -> Line<'static> {
         {
             flush_plain(&mut buf, &mut spans);
             let code: String = chars[i + 1..i + 1 + end].iter().collect();
-            spans.push(Span::styled(
-                code,
-                Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM),
-            ));
+            spans.push(format_inline_code(&code));
             i += end + 2;
             continue;
+        }
+        // Simplification (deliberate scope reduction from the Phase 5 spec):
+        // the URL is rendered inline as dim `<url>` right after the title
+        // rather than surfacing on hover/status-line, since a true hover
+        // preview needs app-wide mouse-position state plumbed through to
+        // this pure `&str -> Vec<Line>` function, which doesn't have access
+        // to it.
+        if chars[i] == '[' {
+            let suffix: String = chars[i..].iter().collect();
+            if let Some((title, url)) = parse_markdown_link(&suffix) {
+                flush_plain(&mut buf, &mut spans);
+                // `[` + title + `]` + `(` + url + `)`.
+                let consumed = title.chars().count() + url.chars().count() + 4;
+                spans.push(Span::styled(
+                    title,
+                    Style::default().fg(Color::Blue).add_modifier(Modifier::UNDERLINED),
+                ));
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(
+                    format!("<{url}>"),
+                    Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM),
+                ));
+                i += consumed;
+                continue;
+            }
         }
         if chars[i] == '@' && (i == 0 || chars[i - 1].is_whitespace()) {
             let start = i;
@@ -222,6 +327,53 @@ fn byte_index(chars: &[char], char_index: usize) -> usize {
     chars[..char_index].iter().map(|c| c.len_utf8()).sum()
 }
 
+/// Inline `` `code` `` span styling, shared by the scanner above and tests.
+/// Solid background (not just dim fg) so a short inline snippet reads as
+/// "code" at a glance the same way a fenced block does post-Phase-5.
+fn format_inline_code(text: &str) -> Span<'static> {
+    Span::styled(text.to_owned(), Style::default().bg(INLINE_CODE_BG).fg(Color::White))
+}
+
+/// Manual `[title](url)` parser — text must *start* with `[`. Why not the
+/// `regex` crate: this repo has zero regex dependency today (syntect's
+/// `regex-fancy` feature is a separate `fancy-regex` crate, not `regex`, and
+/// isn't exposed as a syntax-scanning primitive we can reuse here), and the
+/// grammar is small enough — no nested brackets/parens to worry about in
+/// agent-pasted message bodies — that hand-rolling it beats pulling in a new
+/// dependency for one call site. The line scanner below is the sole
+/// production caller; it re-slices from each `[` it sees and derives how
+/// many chars to skip from the returned title/url lengths, so there's one
+/// parsing definition instead of a scan-index-aware twin to keep in sync.
+fn parse_markdown_link(text: &str) -> Option<(String, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.first() != Some(&'[') {
+        return None;
+    }
+    let mut i = 1;
+    let title_start = i;
+    while i < chars.len() && chars[i] != ']' && chars[i] != '(' && chars[i] != '\n' {
+        i += 1;
+    }
+    if chars.get(i) != Some(&']') || i == title_start {
+        return None;
+    }
+    let title: String = chars[title_start..i].iter().collect();
+    i += 1; // skip ']'
+    if chars.get(i) != Some(&'(') {
+        return None;
+    }
+    i += 1; // skip '('
+    let url_start = i;
+    while i < chars.len() && chars[i] != ')' && chars[i] != '\n' {
+        i += 1;
+    }
+    if chars.get(i) != Some(&')') || i == url_start {
+        return None;
+    }
+    let url: String = chars[url_start..i].iter().collect();
+    Some((title, url))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +408,111 @@ mod tests {
     fn plain_body_without_fences_is_unchanged_text() {
         let lines = highlight_body("just a normal message\nsecond line");
         assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn long_code_block_gets_line_number_gutter() {
+        // 6 content lines > LINE_NUMBER_THRESHOLD (5), so every line should
+        // carry a "  1 │ " style right-aligned 3-digit prefix after the bar.
+        let code = "one\ntwo\nthree\nfour\nfive\nsix";
+        let body = format!("```rust\n{code}\n```");
+        let lines = highlight_body(&body);
+        let first_content_line = lines
+            .iter()
+            .find(|line| line.spans.iter().any(|s| s.content.contains("one")))
+            .expect("first content line present");
+        let numbered = first_content_line
+            .spans
+            .iter()
+            .any(|s| s.content.as_ref() == "  1 │ ");
+        assert!(
+            numbered,
+            "expected line-number gutter span, got {:?}",
+            first_content_line.spans
+        );
+
+        let last_content_line = lines
+            .iter()
+            .find(|line| line.spans.iter().any(|s| s.content.contains("six")))
+            .expect("last content line present");
+        let numbered_last = last_content_line
+            .spans
+            .iter()
+            .any(|s| s.content.as_ref() == "  6 │ ");
+        assert!(
+            numbered_last,
+            "expected line 6 gutter span, got {:?}",
+            last_content_line.spans
+        );
+    }
+
+    #[test]
+    fn short_code_block_has_no_line_numbers() {
+        // 3 lines <= threshold: no gutter noise for short snippets.
+        let body = "```rust\na\nb\nc\n```";
+        let lines = highlight_body(body);
+        let has_gutter = lines
+            .iter()
+            .any(|line| line.spans.iter().any(|s| s.content.contains('│')));
+        assert!(!has_gutter, "did not expect a line-number gutter on a short block");
+    }
+
+    #[test]
+    fn unlabeled_fence_detects_language_from_shebang() {
+        let body = "```\n#!/usr/bin/env python3\nprint('hi')\n```";
+        let lines = highlight_body(body);
+        let label_line = lines
+            .iter()
+            .find(|line| line.alignment == Some(ratatui::layout::Alignment::Right))
+            .expect("label line present");
+        let label_text: String = label_line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            label_text.contains("(auto)"),
+            "expected auto-detected label, got {label_text:?}"
+        );
+    }
+
+    #[test]
+    fn unlabeled_fence_with_no_match_falls_back_to_plain() {
+        let body = "```\nsome unrecognizable gibberish 12345\n```";
+        let lines = highlight_body(body);
+        let label_line = lines
+            .iter()
+            .find(|line| line.alignment == Some(ratatui::layout::Alignment::Right))
+            .expect("label line present");
+        let label_text: String = label_line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(label_text.contains("[plain]"), "expected [plain] label, got {label_text:?}");
+    }
+
+    #[test]
+    fn inline_code_span_has_expected_background_style() {
+        let span = format_inline_code("foo.rs");
+        assert_eq!(span.style.bg, Some(INLINE_CODE_BG));
+        assert_eq!(span.style.fg, Some(Color::White));
+    }
+
+    #[test]
+    fn markdown_link_parses_title_and_url() {
+        let parsed = parse_markdown_link("[agmsg conventions](https://example.com/docs)");
+        assert_eq!(
+            parsed,
+            Some(("agmsg conventions".to_owned(), "https://example.com/docs".to_owned()))
+        );
+    }
+
+    #[test]
+    fn markdown_link_renders_underlined_title_and_dim_url() {
+        let line = highlight_plain_line("see [the doc](https://example.com/x) for details");
+        let contents: Vec<&str> = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(contents.contains(&"the doc"));
+        assert!(contents.contains(&"<https://example.com/x>"));
+    }
+
+    #[test]
+    fn non_link_brackets_are_left_as_plain_text() {
+        // No matching "(url)" after the "]" — must not be mistaken for a link.
+        let line = highlight_plain_line("array indexing: arr[0] not a link");
+        let contents: Vec<&str> = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(contents.iter().any(|c| c.contains("arr[0]")));
     }
 }
