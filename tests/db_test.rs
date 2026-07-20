@@ -279,3 +279,58 @@ fn schema_validation_rejects_missing_columns() {
         .expect_err("invalid schema");
     assert!(error.to_string().contains("スキーマ"));
 }
+
+#[test]
+fn pair_matrix_uses_window_and_flags_twenty_percent_asymmetry() {
+    let fixture = Fixture::new();
+    fixture.insert("ops", "a", "b", "1", "2999-01-01T00:00:00Z", None);
+    fixture.insert("ops", "a", "b", "2", "2999-01-01T00:00:01Z", None);
+    fixture.insert("ops", "b", "a", "3", "2999-01-01T00:00:02Z", None);
+    fixture.insert("ops", "a", "b", "old", "2000-01-01T00:00:00Z", None);
+
+    let matrices = fixture.database().pair_matrices(30).expect("matrices");
+    assert_eq!(matrices.len(), 1);
+    assert_eq!(matrices[0].count("a", "b"), 2);
+    assert_eq!(matrices[0].count("b", "a"), 1);
+    assert!(matrices[0].is_asymmetric("a", "b"));
+}
+
+#[test]
+fn zombie_identities_are_roster_members_without_window_traffic() {
+    let fixture = Fixture::new();
+    fixture.add_team("ops", &["active", "zombie"]);
+    fixture.insert(
+        "ops",
+        "active",
+        "someone",
+        "recent",
+        "2999-01-01T00:00:00Z",
+        None,
+    );
+
+    let zombies = fixture
+        .database()
+        .zombie_identities(&fixture.teams_dir, 30)
+        .expect("zombies");
+    assert_eq!(zombies.len(), 1);
+    assert_eq!(zombies[0].agent, "zombie");
+}
+
+#[test]
+fn stale_unreads_exclude_recent_and_read_messages() {
+    let fixture = Fixture::new();
+    let stale_id = fixture.insert("ops", "a", "b", "stale", "2000-01-01T00:00:00Z", None);
+    fixture.insert("ops", "a", "b", "future", "2999-01-01T00:00:00Z", None);
+    fixture.insert(
+        "ops",
+        "a",
+        "b",
+        "already read",
+        "2000-01-01T00:00:01Z",
+        Some("2000-01-02T00:00:00Z"),
+    );
+
+    let stale = fixture.database().stale_unreads(3).expect("stale");
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].id, stale_id);
+}

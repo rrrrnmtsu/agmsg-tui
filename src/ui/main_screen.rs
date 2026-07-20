@@ -169,9 +169,10 @@ pub fn render_help(frame: &mut Frame<'_>) {
         Line::from("j/k: move or scroll    g/G: first/latest"),
         Line::from("Tab/Shift-Tab: focus   Enter: open/expand"),
         Line::from("c: compose             r/R: read/read-all"),
-        Line::from("Ctrl-A: audit dashboard q/Esc: quit"),
-        Line::from("?: close help"),
+        Line::from("Ctrl-A/a: audit        Ctrl-A: main"),
+        Line::from("q/Esc: quit             ?: close help"),
         Line::from(""),
+        Line::from("Audit: R=refresh, Tab/h/l=team, D/M=action, E=export"),
         Line::from("Composer: Tab=from, Shift-Tab=to, Ctrl-S=send"),
         Line::from("Ctrl-A/E/W and arrows edit the body."),
     ];
