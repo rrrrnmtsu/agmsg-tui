@@ -270,6 +270,66 @@ mod tests {
     }
 
     #[test]
+    fn help_snapshot_covers_phase_seven_agent_keys_at_80_by_24() {
+        let temp = tempdir().expect("tempdir");
+        let db_path = temp.path().join("messages.db");
+        Connection::open(&db_path)
+            .expect("fixture db")
+            .execute_batch(
+                "CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    team TEXT NOT NULL,
+                    from_agent TEXT NOT NULL,
+                    to_agent TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    read_at TEXT
+                );",
+            )
+            .expect("schema");
+        let teams_dir = temp.path().join("teams");
+        fs::create_dir_all(teams_dir.join("ops-hub")).expect("team dir");
+        fs::write(
+            teams_dir.join("ops-hub/config.json"),
+            r#"{"agents":{"codex":{},"claude":{}}}"#,
+        )
+        .expect("config");
+        let mut app = App::load(Paths {
+            db: db_path,
+            teams_dir,
+            scripts_dir: temp.path().join("scripts"),
+            audit_script: temp.path().join("agmsg-audit"),
+            report_dir: temp.path().join("reports"),
+        })
+        .expect("app");
+        // help_return_screen mirrors how `?` is reached from the Agents
+        // screen (see app.rs handle_agents_key) — the popup content itself
+        // is static, but this exercises the same render path as real usage.
+        app.help_return_screen = Screen::Agents;
+        app.screen = Screen::Help;
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| render(frame, &app)).expect("draw");
+        assert_eq!(terminal.backend().size().expect("size").width, 80);
+        assert_eq!(terminal.backend().size().expect("size").height, 24);
+        let snapshot = terminal.backend().to_string();
+        for needle in [
+            "AGENTS",
+            "A",
+            "n new agent",
+            "R rename identity",
+            "T rename team",
+            "X/Del reset identity",
+            "L leave team",
+        ] {
+            assert!(
+                snapshot.contains(needle),
+                "help snapshot missing {needle:?}"
+            );
+        }
+    }
+
+    #[test]
     fn audit_renders_at_80_by_24() {
         let temp = tempdir().expect("tempdir");
         let db_path = temp.path().join("messages.db");
