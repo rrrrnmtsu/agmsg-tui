@@ -1,5 +1,8 @@
-Phase 2 S-1 audit dashboard complete.
-Tests: 18 passed (7 audit-specific).
-Quality: cargo clippy --all-targets -- -D warnings; cargo build --release.
-Startup probe: 10-run average 27.196ms (min 8.112ms, max 195.396ms; includes first cold run).
-Excluded: S-2 through S-5, PTY, burst alert, FTS, stats export.
+agmsg-tui Phase 2 complete in staging.
+
+- cargo test --offline: 22 passed
+- cargo clippy --offline -- -D warnings: passed
+- cargo build --release --offline: warning zero
+- 80x24 startup probe: passed
+- startup (30 runs): min 3.822ms, avg 4.161ms, p95 4.568ms, max 4.790ms
+- source repository sync is delegated because it is outside the writable sandbox
