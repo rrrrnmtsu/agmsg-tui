@@ -15,24 +15,13 @@ pub struct CommandResult {
 #[derive(Clone, Debug)]
 pub struct ScriptRunner {
     scripts_dir: PathBuf,
-    audit_script: PathBuf,
 }
 
 impl ScriptRunner {
-    pub fn new(scripts_dir: impl Into<PathBuf>, audit_script: impl Into<PathBuf>) -> Self {
+    pub fn new(scripts_dir: impl Into<PathBuf>) -> Self {
         Self {
             scripts_dir: scripts_dir.into(),
-            audit_script: audit_script.into(),
         }
-    }
-
-    pub async fn audit(&self) -> Result<CommandResult> {
-        // --fix は候補提示だけで、identity reset 自体は実行しない。
-        self.run_path(
-            &self.audit_script,
-            [OsStr::new("--json"), OsStr::new("--fix")],
-        )
-        .await
     }
 
     pub async fn send(
@@ -97,17 +86,9 @@ impl ScriptRunner {
         S: AsRef<OsStr>,
     {
         let script_path = self.scripts_dir.join(script);
-        self.run_path(&script_path, args).await
-    }
-
-    async fn run_path<I, S>(&self, script_path: &Path, args: I) -> Result<CommandResult>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        ensure_script_exists(script_path)?;
+        ensure_script_exists(&script_path)?;
         let output = Command::new("bash")
-            .arg(script_path)
+            .arg(&script_path)
             .args(args)
             .kill_on_drop(true)
             .output()
