@@ -1,6 +1,6 @@
 # agmsg-tui
 
-`agmsg` の team、member、room、送信、live tail、既読化をターミナル内で扱う Phase 1 MVP です。SQLite は常に read-only 接続し、送信は `send.sh`、既読化は `inbox.sh` に委譲します。
+`agmsg` の team、member、room、送信、live tail、既読化と、Phase 2 S-1 audit ダッシュボードをターミナル内で扱います。SQLite は常に read-only 接続し、送信は `send.sh`、既読化は `inbox.sh` に委譲します。
 
 ## Build and run
 
@@ -28,6 +28,8 @@ cargo build --release
 - `Enter`: teamを開く / 2KB超messageを展開
 - `c`: composer
 - `r` / `R`: 選択messageのrecipient / team全recipientを `inbox.sh` で既読化
+- `Ctrl-A`: main / audit ダッシュボード切替
+- audit: `R`で `~/bin/agmsg-audit --json` を再実行（60秒ごとに自動更新）
 - `?`: help
 - `q` / `Esc`: 終了
 - composer: `Tab`でfrom、`Shift-Tab`でtoを切替、`Ctrl-S`で送信、`Esc`で取消
@@ -38,4 +40,4 @@ cargo build --release
 
 ## Scope
 
-Phase 1 の6項目だけを実装しています。audit、stats、search/filter、zombie cleanup、burst、export、PTY spawn、theme は含みません。
+Phase 1 と Phase 2 S-1 audit ダッシュボードのみを実装しています。S-2 pair matrix、S-3 zombie list、S-4 search/filter、S-5 body preflight、burst、stats export、PTY spawn、FTS、theme は含みません。
