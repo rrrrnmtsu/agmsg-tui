@@ -1,5 +1,10 @@
 # Progress
 
+- 2026-07-20: Phase 9（旧Phase 8）S8-1〜S8-8を全実装。send/read非同期channel、全script 10s timeout、recipient全既読表示、state.json永続化、poll指数backoff、navigation、team別fold、全DB LIKE + lazy jumpを追加。
+- 2026-07-20: 92/92 tests（86→92、新規6）、clippy `-D warnings`、release build warning zero、最終diff review `No issues found, safe to merge`。
+- 2026-07-20: 実DB 5 teams / 754 messages。release startup probe 5回平均6.104ms。
+- 2026-07-20: 実DB + 2秒sleep fake inbox.sh のPTY確認で100ms spinner継続と非ブロック完了反映を確認。DB書き込みは未実施。
+
 - 2026-07-20: Phase 7 S7-1〜S7-6（Agents画面、spawn/join、agent/team rename、reset、leave）を実装。
 - 2026-07-20: 65/65 tests（新規12）、clippy `-D warnings`、release build warning zero、80x24 Agents/全モーダルsnapshotを確認。
 - 2026-07-20: release startup probeはwarmup 1回後10回平均5.298ms。

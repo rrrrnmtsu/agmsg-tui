@@ -1,5 +1,19 @@
 # Error log
 
+## 2026-07-20: Phase 9 navigation追加で80x24 helpの既存キーが範囲外
+
+- Command: `cargo test`
+- Error: `help_snapshot_covers_phase_six_keys_and_draft_at_80_by_24` が `X` を検出できず失敗（68/69 pass）。
+- Cause: Ctrl-D/U・u・[/] を各1行で追加し、MAIN/ROOM後半を初期viewport外へ押し出した。
+- Fix: navigationとread説明を複合行へ圧縮し、新旧キーを80x24初期表示へ収める。
+
+## 2026-07-20: Phase 9 fold state test の旧HashSet API参照
+
+- Command: `cargo test --no-run`
+- Error: `expanded_messages.contains` が `HashMap<String, HashSet<i64>>` への変更後に存在せず E0599。
+- Cause: S8-7 実装後、既存fold test 2 assertionが旧global HashSet APIを参照していた。
+- Fix: active teamのsetを取得してmessage idの有無をassertする形へ更新。
+
 ## 2026-07-20: Phase 7 snapshot assertion patchのcontext不一致
 
 - Command: `apply_patch`でT1 assertionを更新。

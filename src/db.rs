@@ -436,9 +436,16 @@ impl Database {
             i64::try_from(limit.saturating_add(1)).context("履歴件数が大きすぎます")?;
         let connection = self.connect()?;
         let mut statement = connection.prepare(
-            "SELECT id, team, from_agent, to_agent, body, created_at, read_at
+            "WITH cursor AS (
+                 SELECT created_at, id FROM messages WHERE team = ?1 AND id = ?2
+             )
+             SELECT id, team, from_agent, to_agent, body, created_at, read_at
              FROM messages
-             WHERE team = ?1 AND (?2 IS NULL OR id < ?2)
+             WHERE team = ?1
+               AND (?2 IS NULL
+                    OR created_at < (SELECT created_at FROM cursor)
+                    OR (created_at = (SELECT created_at FROM cursor)
+                        AND id < (SELECT id FROM cursor)))
              ORDER BY created_at DESC, id DESC
              LIMIT ?3",
         )?;
@@ -472,6 +479,43 @@ impl Database {
         Ok(statement
             .query_map([team], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn unread_count_for_recipient(&self, team: &str, recipient: &str) -> Result<usize> {
+        let connection = self.connect()?;
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE team = ?1 AND to_agent = ?2 AND read_at IS NULL",
+            params![team, recipient],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or_default())
+    }
+
+    /// Room検索はactive team内の全履歴を対象にし、DB自体はREAD_ONLYを維持する。
+    pub fn first_search_match_id(
+        &self,
+        team: &str,
+        query: &str,
+        member_filter: Option<&str>,
+    ) -> Result<Option<i64>> {
+        let connection = self.connect()?;
+        let pattern = format!("%{}%", escape_like_pattern(query));
+        Ok(connection
+            .query_row(
+            "SELECT id
+             FROM messages
+             WHERE team = ?1
+               AND (body LIKE ?2 ESCAPE '\\' COLLATE NOCASE
+                    OR from_agent LIKE ?2 ESCAPE '\\' COLLATE NOCASE
+                    OR to_agent LIKE ?2 ESCAPE '\\' COLLATE NOCASE)
+               AND (?3 IS NULL OR from_agent = ?3 OR to_agent = ?3)
+             ORDER BY created_at ASC, id ASC
+             LIMIT 1",
+            params![team, pattern, member_filter],
+            |row| row.get(0),
+        )
+            .optional()?)
     }
 
     pub fn new_messages_for_team(&self, team: &str, last_seen_id: i64) -> Result<Vec<Message>> {
@@ -618,4 +662,11 @@ fn map_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         created_at: row.get(5)?,
         read_at: row.get(6)?,
     })
+}
+
+fn escape_like_pattern(query: &str) -> String {
+    query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use crossterm::execute;
 use crossterm::style::Print;
+use serde::{Deserialize, Serialize};
 
 /// Rolling window used to detect a message burst.
 pub const BURST_WINDOW: Duration = Duration::from_secs(60);
@@ -37,7 +38,8 @@ pub const NOTIFY_SETTING_LABELS: [&str; NOTIFY_SETTING_COUNT] = [
 /// Toggle state for the `Ctrl+N` settings popup. `bell` doubles as the
 /// `Ctrl+B` mute target — one flag, two entry points, so the popup checkbox
 /// and the quick-mute key can never disagree about whether the bell is on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NotifySettings {
     pub bell: bool,
     pub desktop: bool,

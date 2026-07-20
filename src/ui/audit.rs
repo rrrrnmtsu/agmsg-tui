@@ -262,14 +262,19 @@ fn render_items(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let style = if app.status.is_error {
+    let status_text = if app.poll_offline && !app.status.text.starts_with("poll offline") {
+        format!("poll offline | {}", app.status.text)
+    } else {
+        app.status.text.clone()
+    };
+    let style = if app.poll_offline || app.status.is_error {
         Style::default().fg(Color::Red)
     } else {
         Style::default().fg(Color::Green)
     };
     if app.status.text.starts_with("AGMSG_RESOLVE_PROJECT=") {
         frame.render_widget(
-            Paragraph::new(app.status.text.as_str())
+            Paragraph::new(status_text)
                 .style(style)
                 .wrap(Wrap { trim: false }),
             area,
@@ -278,7 +283,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
     frame.render_widget(
         Paragraph::new(vec![
-            Line::styled(app.status.text.as_str(), style),
+            Line::styled(status_text, style),
             Line::raw("Ctrl-A/Tab:main R:refresh h/l:team j/k:item D:reset-cmd M:read E:export"),
         ]),
         area,

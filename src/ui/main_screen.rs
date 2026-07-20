@@ -35,7 +35,12 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         return;
     }
 
-    let status_style = if app.status.is_error {
+    let status_text = if app.poll_offline && !app.status.text.starts_with("poll offline") {
+        format!("poll offline | {}", app.status.text)
+    } else {
+        app.status.text.clone()
+    };
+    let status_style = if app.poll_offline || app.status.is_error {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
     } else if app.status.text.starts_with('⚠') {
         Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
@@ -43,7 +48,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         Style::default().fg(Color::DarkGray)
     };
     frame.render_widget(
-        Paragraph::new(app.status.text.as_str()).style(status_style),
+        Paragraph::new(status_text).style(status_style),
         layout.status,
     );
 }
@@ -213,7 +218,7 @@ fn render_room(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
 
     let footer = Line::from(vec![
-        Span::raw("  [c][r][R][/][?:help]  "),
+        Span::raw("  [c][r:read-recipient][R][/][?:help]  "),
         Span::styled("details: ?", Style::default().fg(Color::DarkGray)),
     ]);
     lines.push(footer);
@@ -321,11 +326,11 @@ const HELP_LEFT: &[HelpSection] = &[
         title: "MAIN / ROOM",
         entries: &[
             ("j/k  ↑/↓", "Move selection"),
-            ("g / G", "Jump to first / latest message"),
-            ("Enter", "Open / fold message"),
-            ("x / X", "Toggle fold"),
+            ("g/G  Ctrl-D/U", "Filtered edges / half page"),
+            ("u  [ / ]", "Next unread / previous-next team"),
+            ("Enter  x/X", "Open / toggle message fold"),
             ("c", "Compose message"),
-            ("r / R", "Mark read / mark team read"),
+            ("r / R", "Recipient-all / team-all read"),
             ("a", "Open audit dashboard"),
             ("/  n / N", "Search, next / prev match"),
             ("y", "Yank body to clipboard"),

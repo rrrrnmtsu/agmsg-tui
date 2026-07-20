@@ -1,8 +1,12 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use tokio::process::Command;
+use tokio::time::timeout;
+
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandResult {
@@ -16,6 +20,7 @@ pub struct CommandResult {
 pub struct ScriptRunner {
     scripts_dir: PathBuf,
     audit_script: PathBuf,
+    timeout: Duration,
 }
 
 impl ScriptRunner {
@@ -23,7 +28,14 @@ impl ScriptRunner {
         Self {
             scripts_dir: scripts_dir.into(),
             audit_script: audit_script.into(),
+            timeout: SCRIPT_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     pub async fn audit(&self) -> Result<CommandResult> {
@@ -234,16 +246,32 @@ impl ScriptRunner {
         let mut command = Command::new("bash");
         command.arg(script_path).args(args).kill_on_drop(true);
         command.envs(envs.iter().copied());
-        let output = command
-            .output()
-            .await
-            .with_context(|| format!("{} を実行できません", script_path.display()))?;
+        let output = match timeout(self.timeout, command.output()).await {
+            Ok(output) => {
+                output.with_context(|| format!("{} を実行できません", script_path.display()))?
+            }
+            Err(_) => {
+                let script = script_path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .unwrap_or("script");
+                bail!("timeout: {script} ({})", timeout_label(self.timeout));
+            }
+        };
         Ok(CommandResult {
             success: output.status.success(),
             exit_code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         })
+    }
+}
+
+fn timeout_label(duration: Duration) -> String {
+    if duration.subsec_nanos() == 0 {
+        format!("{}s", duration.as_secs())
+    } else {
+        format!("{}ms", duration.as_millis())
     }
 }
 
@@ -288,6 +316,7 @@ fn ensure_script_exists(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::{Duration, Instant};
 
     use super::ScriptRunner;
 
@@ -356,5 +385,22 @@ mod tests {
             result.stdout,
             "env=0\n</tmp/project with space>\n<codex>\n<codex-worker>"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn script_timeout_returns_exact_error_without_waiting_for_child() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let scripts = temp.path().join("scripts");
+        fs::create_dir_all(&scripts).expect("scripts dir");
+        fs::write(scripts.join("send.sh"), "#!/bin/bash\nsleep 5\n").expect("send script");
+        let runner = ScriptRunner::new(&scripts, temp.path().join("agmsg-audit"))
+            .with_timeout(Duration::from_millis(20));
+        let started = Instant::now();
+        let error = runner
+            .send("ops", "codex", "claude", "hello")
+            .await
+            .expect_err("timeout");
+        assert_eq!(error.to_string(), "timeout: send.sh (20ms)");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

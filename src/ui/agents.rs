@@ -42,7 +42,12 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     render_teams(frame, app, columns[0]);
     render_identities(frame, app, columns[1]);
 
-    let status_style = if app.status.is_error {
+    let status_text = if app.poll_offline && !app.status.text.starts_with("poll offline") {
+        format!("poll offline | {}", app.status.text)
+    } else {
+        app.status.text.clone()
+    };
+    let status_style = if app.poll_offline || app.status.is_error {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
     } else if app.status.text.starts_with('⚠') {
         Style::default()
@@ -52,7 +57,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         Style::default().fg(Color::DarkGray)
     };
     frame.render_widget(
-        Paragraph::new(app.status.text.as_str()).style(status_style),
+        Paragraph::new(status_text).style(status_style),
         rows[1],
     );
     frame.render_widget(

@@ -179,6 +179,7 @@ mod tests {
             scripts_dir: temp.path().join("scripts"),
             audit_script: temp.path().join("agmsg-audit"),
             report_dir: temp.path().join("reports"),
+            state_file: temp.path().join("state.json"),
         })
         .expect("app");
         (temp, app)
@@ -215,6 +216,7 @@ mod tests {
             scripts_dir: temp.path().join("scripts"),
             audit_script: temp.path().join("agmsg-audit"),
             report_dir: temp.path().join("reports"),
+            state_file: temp.path().join("state.json"),
         })
         .expect("app");
         let backend = TestBackend::new(80, 24);
@@ -255,6 +257,7 @@ mod tests {
             scripts_dir: temp.path().join("scripts"),
             audit_script: temp.path().join("agmsg-audit"),
             report_dir: temp.path().join("reports"),
+            state_file: temp.path().join("state.json"),
         })
         .expect("app");
         app.screen = Screen::Help;
@@ -303,6 +306,7 @@ mod tests {
             scripts_dir: temp.path().join("scripts"),
             audit_script: temp.path().join("agmsg-audit"),
             report_dir: temp.path().join("reports"),
+            state_file: temp.path().join("state.json"),
         })
         .expect("app");
         // help_return_screen mirrors how `?` is reached from the Agents
@@ -372,6 +376,7 @@ mod tests {
             scripts_dir: temp.path().join("scripts"),
             audit_script: temp.path().join("agmsg-audit"),
             report_dir: temp.path().join("reports"),
+            state_file: temp.path().join("state.json"),
         })
         .expect("app");
         app.screen = Screen::Audit;

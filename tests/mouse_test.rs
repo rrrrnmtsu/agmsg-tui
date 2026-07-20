@@ -40,6 +40,7 @@ fn fixture_app() -> (TempDir, App) {
         scripts_dir: temp.path().join("scripts"),
         audit_script: temp.path().join("agmsg-audit"),
         report_dir: temp.path().join("reports"),
+        state_file: temp.path().join("state.json"),
     })
     .expect("app");
     (temp, app)

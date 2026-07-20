@@ -17,7 +17,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 
 use agmsg_tui::agents::AgentOperation;
-use agmsg_tui::app::{App, AppAction, Screen};
+use agmsg_tui::app::{App, AppAction, InFlightOperation, Screen};
 use agmsg_tui::clipboard;
 use agmsg_tui::config::{Cli, Paths};
 use agmsg_tui::exec::CommandResult;
@@ -27,6 +27,16 @@ use agmsg_tui::poll::LivePoller;
 use agmsg_tui::ui;
 
 const AUDIT_REFRESH_PERIOD: Duration = Duration::from_secs(60);
+const SPINNER_PERIOD: Duration = Duration::from_millis(100);
+
+enum AsyncCommandResult {
+    Send(Result<CommandResult, String>),
+    MarkRead {
+        result: Result<CommandResult, String>,
+        label: String,
+        unread_count: usize,
+    },
+}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -58,9 +68,13 @@ async fn main() -> Result<()> {
         ScriptRunner::new(paths.scripts_dir, paths.audit_script),
     )
     .await;
+    let state_result = app.save_state();
     drop(terminal);
     drop(guard);
-    result
+    match result {
+        Ok(()) => state_result,
+        Err(error) => Err(error),
+    }
 }
 
 async fn run_tui(
@@ -71,9 +85,12 @@ async fn run_tui(
     let last_seen_id = app.database.last_seen_id()?;
     let mut poller = LivePoller::new(last_seen_id);
     let (audit_tx, mut audit_rx) = unbounded_channel::<Result<CommandResult, String>>();
+    let (command_tx, mut command_rx) = unbounded_channel::<AsyncCommandResult>();
     let mut audit_refresh =
         interval_at(Instant::now() + AUDIT_REFRESH_PERIOD, AUDIT_REFRESH_PERIOD);
     audit_refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut spinner = interval_at(Instant::now() + SPINNER_PERIOD, SPINNER_PERIOD);
+    spinner.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut needs_draw = true;
     let mut notify_sink = NotificationSink::new();
 
@@ -98,6 +115,33 @@ async fn run_tui(
             needs_draw = true;
         }
 
+        while let Ok(completion) = command_rx.try_recv() {
+            app.finish_operation();
+            match completion {
+                AsyncCommandResult::Send(result) => match result {
+                    Ok(result) => {
+                        if let Err(error) = app.complete_send(&result) {
+                            app.set_error(&error);
+                        }
+                    }
+                    Err(error) => app.set_error(&anyhow::anyhow!(error)),
+                },
+                AsyncCommandResult::MarkRead {
+                    result,
+                    label,
+                    unread_count,
+                } => match result {
+                    Ok(result) => {
+                        if let Err(error) = app.complete_mark_read(&result, &label, unread_count) {
+                            app.set_error(&error);
+                        }
+                    }
+                    Err(error) => app.set_error(&anyhow::anyhow!(error)),
+                },
+            }
+            needs_draw = true;
+        }
+
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
                 Event::Key(key) => {
@@ -108,7 +152,7 @@ async fn run_tui(
                     if matches!(action, AppAction::RefreshAudit) {
                         audit_refresh.reset();
                     }
-                    execute_action(app, &scripts, &audit_tx, action).await;
+                    execute_action(app, &scripts, &audit_tx, &command_tx, action).await;
                     needs_draw = true;
                 }
                 Event::Mouse(mouse) => {
@@ -143,9 +187,13 @@ async fn run_tui(
             }
             Ok(_) => {}
             Err(error) => {
-                app.set_error(&error);
+                app.set_poll_error(&error);
                 needs_draw = true;
             }
+        }
+        if poller.take_recovered() {
+            app.set_poll_recovered();
+            needs_draw = true;
         }
 
         // The burst banner has no user-driven close key, so it needs its own
@@ -160,13 +208,27 @@ async fn run_tui(
             needs_draw = true;
         }
 
+        if app.in_flight.is_some()
+            && timeout(Duration::from_millis(1), spinner.tick())
+                .await
+                .is_ok()
+            && app.advance_spinner()
+        {
+            needs_draw = true;
+        }
+
+        if let Err(error) = app.persist_state_if_due(std::time::Instant::now()) {
+            app.set_error(&error);
+            needs_draw = true;
+        }
+
         if timeout(Duration::from_millis(1), audit_refresh.tick())
             .await
             .is_ok()
             && app.screen == Screen::Audit
         {
             let action = app.request_audit_refresh();
-            execute_action(app, &scripts, &audit_tx, action).await;
+            execute_action(app, &scripts, &audit_tx, &command_tx, action).await;
             needs_draw = true;
         }
     }
@@ -176,40 +238,68 @@ async fn execute_action(
     app: &mut App,
     scripts: &ScriptRunner,
     audit_tx: &UnboundedSender<Result<CommandResult, String>>,
+    command_tx: &UnboundedSender<AsyncCommandResult>,
     action: AppAction,
 ) {
     match action {
         AppAction::None | AppAction::Quit => {}
-        AppAction::Send(request) => match scripts
-            .send(&request.team, &request.from, &request.to, &request.body)
-            .await
-        {
-            Ok(result) => {
-                if let Err(error) = app.complete_send(&result) {
-                    app.set_error(&error);
-                }
+        AppAction::Send(request) => {
+            if !app.start_operation(InFlightOperation::Send) {
+                return;
             }
-            Err(error) => app.set_error(&error),
-        },
-        AppAction::MarkRecipient { team, recipient } => {
-            match scripts.mark_recipient_read(&team, &recipient).await {
-                Ok(result) => {
-                    if let Err(error) = app.complete_mark_read(&result, &recipient) {
-                        app.set_error(&error);
-                    }
-                }
-                Err(error) => app.set_error(&error),
-            }
+            let scripts = scripts.clone();
+            let command_tx = command_tx.clone();
+            tokio::spawn(async move {
+                let result = scripts
+                    .send(&request.team, &request.from, &request.to, &request.body)
+                    .await
+                    .map_err(|error| error.to_string());
+                let _ = command_tx.send(AsyncCommandResult::Send(result));
+            });
         }
-        AppAction::MarkTeam { team, recipients } => {
-            match scripts.mark_team_read(&team, &recipients).await {
-                Ok(result) => {
-                    if let Err(error) = app.complete_mark_read(&result, &team) {
-                        app.set_error(&error);
-                    }
-                }
-                Err(error) => app.set_error(&error),
+        AppAction::MarkRecipient {
+            team,
+            recipient,
+            unread_count,
+        } => {
+            if !app.start_operation(InFlightOperation::MarkRead) {
+                return;
             }
+            let scripts = scripts.clone();
+            let command_tx = command_tx.clone();
+            tokio::spawn(async move {
+                let result = scripts
+                    .mark_recipient_read(&team, &recipient)
+                    .await
+                    .map_err(|error| error.to_string());
+                let _ = command_tx.send(AsyncCommandResult::MarkRead {
+                    result,
+                    label: recipient,
+                    unread_count,
+                });
+            });
+        }
+        AppAction::MarkTeam {
+            team,
+            recipients,
+            unread_count,
+        } => {
+            if !app.start_operation(InFlightOperation::MarkRead) {
+                return;
+            }
+            let scripts = scripts.clone();
+            let command_tx = command_tx.clone();
+            tokio::spawn(async move {
+                let result = scripts
+                    .mark_team_read(&team, &recipients)
+                    .await
+                    .map_err(|error| error.to_string());
+                let _ = command_tx.send(AsyncCommandResult::MarkRead {
+                    result,
+                    label: team,
+                    unread_count,
+                });
+            });
         }
         AppAction::RefreshAudit => {
             let scripts = scripts.clone();

@@ -1,13 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use serde::{Deserialize, Serialize};
 
 use crate::agents::{
     AgentFocus, AgentModal, AgentOperation, CLI_TYPES, SpawnModalState, SpawnStep,
@@ -23,9 +24,14 @@ use crate::exec::{CommandResult, reset_command_display};
 use crate::notify::{
     BURST_ALERT_DURATION, BurstTracker, NOTIFY_SETTING_COUNT, NotifySettings, PendingNotification,
 };
-use crate::ui::{MouseTarget, SIDEBAR_DEFAULT_PCT, compute_layout, hit_test, resize_pct_from_column};
+use crate::state::PersistentState;
+use crate::ui::{
+    MouseTarget, SIDEBAR_MAX_PCT, SIDEBAR_MIN_PCT, compute_layout, hit_test, resize_pct_from_column,
+};
 
 const HISTORY_PAGE_SIZE: usize = 200;
+const HALF_PAGE_MESSAGES: usize = 10;
+const STATE_DEBOUNCE: Duration = Duration::from_secs(3);
 /// Body length (in chars, not bytes — folding is about visual line count,
 /// not wire size) past which the room pane shows a bounded preview instead
 /// of the full message. Separate from `BODY_WARN_BYTES`/`BODY_BLOCK_BYTES`,
@@ -63,7 +69,7 @@ pub struct StatusLine {
     pub is_error: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposerState {
     pub roster: Vec<String>,
     pub from_index: usize,
@@ -161,15 +167,32 @@ pub enum AppAction {
     MarkRecipient {
         team: String,
         recipient: String,
+        unread_count: usize,
     },
     MarkTeam {
         team: String,
         recipients: Vec<String>,
+        unread_count: usize,
     },
     RefreshAudit,
     ExportReport,
     Yank(String),
     ManageAgent(AgentOperation),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InFlightOperation {
+    Send,
+    MarkRead,
+}
+
+impl InFlightOperation {
+    fn status_label(self) -> &'static str {
+        match self {
+            Self::Send => "sending",
+            Self::MarkRead => "marking read",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -197,11 +220,10 @@ pub struct App {
     pub help_scroll: u16,
     pub input_mode: InputMode,
     pub composer: Option<ComposerState>,
-    pub draft: Option<ComposerState>,
-    pub draft_team: Option<String>,
+    pub drafts: HashMap<String, ComposerState>,
     pub status: StatusLine,
     pub has_more_history: bool,
-    pub expanded_messages: HashSet<i64>,
+    pub expanded_messages: HashMap<String, HashSet<i64>>,
     pub audit_report: Option<AuditReport>,
     pub audit_loading: bool,
     pub pair_matrices: Vec<PairMatrix>,
@@ -252,6 +274,10 @@ pub struct App {
     /// `Ctrl+N` settings popup; `Some(index)` is the highlighted row, `None`
     /// closed.
     pub notify_popup: Option<usize>,
+    pub in_flight: Option<InFlightOperation>,
+    spinner_frame: usize,
+    pub poll_offline: bool,
+    state_dirty_since: Option<Instant>,
 }
 
 impl App {
@@ -259,12 +285,18 @@ impl App {
         let database = Database::new(paths.db.clone());
         database.validate_schema()?;
         let teams = database.team_summaries(&paths.teams_dir)?;
-        let active_team = teams.first().map(|team| team.name.clone());
+        let persisted = PersistentState::load(&paths.state_file);
+        let selected_team = persisted
+            .last_team
+            .as_ref()
+            .and_then(|last| teams.iter().position(|team| &team.name == last))
+            .unwrap_or_default();
+        let active_team = teams.get(selected_team).map(|team| team.name.clone());
         let mut app = Self {
             paths,
             database,
             teams,
-            selected_team: 0,
+            selected_team,
             active_team,
             members: Vec::new(),
             selected_member: 0,
@@ -276,14 +308,13 @@ impl App {
             help_scroll: 0,
             input_mode: InputMode::Normal,
             composer: None,
-            draft: None,
-            draft_team: None,
+            drafts: persisted.drafts,
             status: StatusLine {
                 text: "ready".to_owned(),
                 is_error: false,
             },
             has_more_history: false,
-            expanded_messages: HashSet::new(),
+            expanded_messages: HashMap::new(),
             audit_report: None,
             audit_loading: false,
             pair_matrices: Vec::new(),
@@ -292,7 +323,9 @@ impl App {
             audit_team_index: 0,
             audit_selected: 0,
             audit_detail: None,
-            sidebar_pct: SIDEBAR_DEFAULT_PCT,
+            sidebar_pct: persisted
+                .sidebar_pct
+                .clamp(SIDEBAR_MIN_PCT, SIDEBAR_MAX_PCT),
             resize_dragging: false,
             current_identity: env::var("AGMSG_IDENTITY").ok(),
             member_filter: None,
@@ -304,14 +337,97 @@ impl App {
             agent_focus: AgentFocus::Identities,
             agent_modal: None,
             agent_restart_needed: None,
-            notify_settings: NotifySettings::default(),
+            notify_settings: persisted.notify_settings,
             burst_tracker: BurstTracker::new(),
             burst_alert: None,
             pending_notifications: Vec::new(),
             notify_popup: None,
+            in_flight: None,
+            spinner_frame: 0,
+            poll_offline: false,
+            state_dirty_since: None,
         };
         app.reload_selected_team()?;
+        app.state_dirty_since = None;
         Ok(app)
+    }
+
+    fn persistence_snapshot(&self) -> PersistentState {
+        let mut drafts = self.drafts.clone();
+        if let (Some(team), Some(composer)) = (self.selected_team_name(), self.composer.as_ref()) {
+            drafts.insert(team.to_owned(), composer.clone());
+        }
+        PersistentState {
+            sidebar_pct: self.sidebar_pct,
+            last_team: self.active_team.clone(),
+            drafts,
+            notify_settings: self.notify_settings,
+            ..PersistentState::default()
+        }
+    }
+
+    pub fn persist_state_if_due(&mut self, now: Instant) -> Result<bool> {
+        if !self
+            .state_dirty_since
+            .is_some_and(|changed| now.saturating_duration_since(changed) >= STATE_DEBOUNCE)
+        {
+            return Ok(false);
+        }
+        match self.save_state() {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                self.state_dirty_since = Some(now);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn save_state(&mut self) -> Result<()> {
+        self.persistence_snapshot().save(&self.paths.state_file)?;
+        self.state_dirty_since = None;
+        Ok(())
+    }
+
+    fn mark_state_changed(&mut self) {
+        self.state_dirty_since = Some(Instant::now());
+    }
+
+    pub fn start_operation(&mut self, operation: InFlightOperation) -> bool {
+        if self.in_flight.is_some() {
+            return false;
+        }
+        self.in_flight = Some(operation);
+        self.spinner_frame = 0;
+        self.update_spinner_status();
+        true
+    }
+
+    pub fn finish_operation(&mut self) {
+        self.in_flight = None;
+        self.spinner_frame = 0;
+    }
+
+    pub fn advance_spinner(&mut self) -> bool {
+        if self.in_flight.is_none() {
+            return false;
+        }
+        self.spinner_frame = (self.spinner_frame + 1) % 4;
+        self.update_spinner_status();
+        true
+    }
+
+    fn update_spinner_status(&mut self) {
+        const FRAMES: [char; 4] = ['|', '/', '-', '\\'];
+        if let Some(operation) = self.in_flight {
+            self.status = StatusLine {
+                text: format!(
+                    "{}... {}",
+                    operation.status_label(),
+                    FRAMES[self.spinner_frame]
+                ),
+                is_error: false,
+            };
+        }
     }
 
     pub fn selected_team_name(&self) -> Option<&str> {
@@ -346,7 +462,10 @@ impl App {
 
     pub fn body_is_folded(&self, message: &Message) -> bool {
         message.body.chars().count() > FOLD_CHAR_THRESHOLD
-            && !self.expanded_messages.contains(&message.id)
+            && !self
+                .expanded_messages
+                .get(&message.team)
+                .is_some_and(|ids| ids.contains(&message.id))
     }
 
     /// `true` when `message` should count as "mine" for the self-message
@@ -385,7 +504,8 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return Ok(AppAction::None);
         }
-        match self.screen {
+        let before = self.persistence_snapshot();
+        let result = match self.screen {
             Screen::Composer => self.handle_composer_key(key),
             Screen::Help => {
                 match key.code {
@@ -412,7 +532,11 @@ impl App {
             Screen::Audit => self.handle_audit_key(key),
             Screen::Agents => self.handle_agents_key(key),
             Screen::Main => self.handle_main_key(key),
+        };
+        if self.persistence_snapshot() != before {
+            self.mark_state_changed();
         }
+        result
     }
 
     /// Mouse handling only touches focus/resize state, so it never needs to
@@ -424,6 +548,7 @@ impl App {
         if self.screen != Screen::Main {
             return;
         }
+        let previous_sidebar_pct = self.sidebar_pct;
         let layout = compute_layout(terminal_area, self.sidebar_pct);
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -442,6 +567,9 @@ impl App {
                 self.resize_dragging = false;
             }
             _ => {}
+        }
+        if self.sidebar_pct != previous_sidebar_pct {
+            self.mark_state_changed();
         }
     }
 
@@ -542,8 +670,12 @@ impl App {
 
     pub fn complete_send(&mut self, result: &CommandResult) -> Result<()> {
         if result.success {
+            if let Some(team) = self.selected_team_name().map(str::to_owned) {
+                self.drafts.remove(&team);
+            }
             self.screen = Screen::Main;
             self.composer = None;
+            self.mark_state_changed();
             self.refresh_team_summaries()?;
             self.reload_selected_team()?;
             self.status = StatusLine {
@@ -568,7 +700,12 @@ impl App {
         Ok(())
     }
 
-    pub fn complete_mark_read(&mut self, result: &CommandResult, label: &str) -> Result<()> {
+    pub fn complete_mark_read(
+        &mut self,
+        result: &CommandResult,
+        label: &str,
+        unread_count: usize,
+    ) -> Result<()> {
         self.refresh_team_summaries()?;
         self.reload_selected_team()?;
         if self.screen == Screen::Audit {
@@ -576,7 +713,7 @@ impl App {
         }
         if result.success {
             self.status = StatusLine {
-                text: format!("marked read: {label}"),
+                text: format!("marked read: all for {label} ({unread_count} msgs)"),
                 is_error: false,
             };
         } else {
@@ -697,6 +834,22 @@ impl App {
         };
     }
 
+    pub fn set_poll_error(&mut self, error: &anyhow::Error) {
+        self.poll_offline = true;
+        self.status = StatusLine {
+            text: format!("poll offline: {error}"),
+            is_error: true,
+        };
+    }
+
+    pub fn set_poll_recovered(&mut self) {
+        self.poll_offline = false;
+        self.status = StatusLine {
+            text: "poll recovered".to_owned(),
+            is_error: false,
+        };
+    }
+
     fn handle_main_key(&mut self, key: KeyEvent) -> Result<AppAction> {
         // Modal: the notification settings popup swallows everything except
         // its own nav/close keys, same shape as the MEMBER info popup below.
@@ -713,7 +866,7 @@ impl App {
             return Ok(AppAction::None);
         }
         if self.input_mode == InputMode::Search {
-            return Ok(self.handle_search_key(key));
+            return self.handle_search_key(key);
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('a') {
             return self.open_audit();
@@ -732,6 +885,14 @@ impl App {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
             self.notify_popup = Some(0);
+            return Ok(AppAction::None);
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('d') {
+            self.move_half_page(1)?;
+            return Ok(AppAction::None);
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
+            self.move_half_page(-1)?;
             return Ok(AppAction::None);
         }
         if key.code == KeyCode::Esc {
@@ -757,6 +918,9 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => self.move_up()?,
             KeyCode::Char('g') => self.move_first(),
             KeyCode::Char('G') => self.move_last(),
+            KeyCode::Char('u') => self.move_to_next_unread(),
+            KeyCode::Char('[') => self.cycle_team(-1)?,
+            KeyCode::Char(']') => self.cycle_team(1)?,
             KeyCode::Enter => self.activate_selection()?,
             KeyCode::Char('c') => self.open_composer()?,
             KeyCode::Char('r') => return self.mark_selected_action(),
@@ -1459,10 +1623,14 @@ impl App {
     }
 
     fn handle_composer_key(&mut self, key: KeyEvent) -> Result<AppAction> {
+        if self.in_flight == Some(InFlightOperation::Send) {
+            return Ok(AppAction::None);
+        }
         if key.code == KeyCode::Esc {
             let team = self.selected_team_name().map(str::to_owned);
-            self.draft = self.composer.take();
-            self.draft_team = self.draft.as_ref().and(team);
+            if let (Some(team), Some(composer)) = (team, self.composer.take()) {
+                self.drafts.insert(team, composer);
+            }
             self.screen = Screen::Main;
             self.status = StatusLine {
                 text: "draft saved".to_owned(),
@@ -1479,6 +1647,10 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('s') => {
+                    if self.in_flight.is_some() {
+                        self.update_spinner_status();
+                        return Ok(AppAction::None);
+                    }
                     let Some(team) = self.selected_team_name().map(str::to_owned) else {
                         return Ok(AppAction::None);
                     };
@@ -1516,8 +1688,9 @@ impl App {
                 KeyCode::Char('k') => {
                     composer.body.clear();
                     composer.cursor = 0;
-                    self.draft = None;
-                    self.draft_team = None;
+                    if let Some(team) = self.selected_team_name().map(str::to_owned) {
+                        self.drafts.remove(&team);
+                    }
                     self.status = StatusLine {
                         text: "draft cleared".to_owned(),
                         is_error: false,
@@ -1644,11 +1817,23 @@ impl App {
     }
 
     fn mark_stale_action(&mut self) -> Result<AppAction> {
+        if self.in_flight.is_some() {
+            self.update_spinner_status();
+            return Ok(AppAction::None);
+        }
         match self.selected_audit_item() {
-            Some(AuditSelection::Stale(stale)) => Ok(AppAction::MarkRecipient {
-                team: stale.team.clone(),
-                recipient: stale.to_agent.clone(),
-            }),
+            Some(AuditSelection::Stale(stale)) => {
+                let team = stale.team.clone();
+                let recipient = stale.to_agent.clone();
+                let unread_count = self
+                    .database
+                    .unread_count_for_recipient(&team, &recipient)?;
+                Ok(AppAction::MarkRecipient {
+                    team,
+                    recipient,
+                    unread_count,
+                })
+            }
             _ => {
                 self.status = StatusLine {
                     text: "M is available for stale unread messages".to_owned(),
@@ -1780,6 +1965,106 @@ impl App {
         }
     }
 
+    fn move_half_page(&mut self, step: isize) -> Result<()> {
+        if self.focus != Focus::Room {
+            return Ok(());
+        }
+        let selected_id = self.selected_message().map(|message| message.id);
+        if step < 0 {
+            loop {
+                let older_matches = self
+                    .messages
+                    .iter()
+                    .filter(|message| self.message_matches_filters(message))
+                    .take_while(|message| Some(message.id) != selected_id)
+                    .count();
+                if older_matches >= HALF_PAGE_MESSAGES || !self.has_more_history {
+                    break;
+                }
+                let previous_len = self.messages.len();
+                self.load_older_history()?;
+                if let Some(selected_id) = selected_id
+                    && let Some(index) = self
+                        .messages
+                        .iter()
+                        .position(|message| message.id == selected_id)
+                {
+                    self.selected_message = index;
+                }
+                if self.messages.len() == previous_len {
+                    break;
+                }
+            }
+        }
+        let visible: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| self.message_matches_filters(message).then_some(index))
+            .collect();
+        if visible.is_empty() {
+            return Ok(());
+        }
+        let current = visible
+            .iter()
+            .position(|&index| index == self.selected_message)
+            .unwrap_or_else(|| {
+                visible
+                    .partition_point(|&index| index < self.selected_message)
+                    .saturating_sub(usize::from(step < 0))
+                    .min(visible.len() - 1)
+            });
+        let target = if step < 0 {
+            current.saturating_sub(HALF_PAGE_MESSAGES)
+        } else {
+            (current + HALF_PAGE_MESSAGES).min(visible.len() - 1)
+        };
+        self.selected_message = visible[target];
+        Ok(())
+    }
+
+    fn move_to_next_unread(&mut self) {
+        if self.messages.is_empty() {
+            return;
+        }
+        let mut unread: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| {
+                (message.read_at.is_none() && self.message_matches_filters(message))
+                    .then_some(index)
+            })
+            .collect();
+        unread.sort_unstable();
+        if unread.is_empty() {
+            self.status = StatusLine {
+                text: "no unread messages".to_owned(),
+                is_error: false,
+            };
+            return;
+        }
+        self.selected_message = unread
+            .iter()
+            .copied()
+            .find(|&index| index > self.selected_message)
+            .unwrap_or(unread[0]);
+    }
+
+    fn cycle_team(&mut self, step: isize) -> Result<()> {
+        if self.teams.is_empty() {
+            return Ok(());
+        }
+        self.selected_team = if step < 0 {
+            self.selected_team
+                .checked_sub(1)
+                .unwrap_or(self.teams.len() - 1)
+        } else {
+            (self.selected_team + 1) % self.teams.len()
+        };
+        self.reload_selected_team()
+    }
+
     fn activate_selection(&mut self) -> Result<()> {
         match self.focus {
             Focus::Teams => self.reload_selected_team()?,
@@ -1799,9 +2084,11 @@ impl App {
         if message.body.chars().count() <= FOLD_CHAR_THRESHOLD {
             return;
         }
+        let team = message.team.clone();
         let id = message.id;
-        if !self.expanded_messages.remove(&id) {
-            self.expanded_messages.insert(id);
+        let expanded = self.expanded_messages.entry(team).or_default();
+        if !expanded.remove(&id) {
+            expanded.insert(id);
         }
     }
 
@@ -1875,6 +2162,10 @@ impl App {
     /// selected member as read, delegated to inbox.sh like every other
     /// mark-read path in this app (memory: agmsg write-path discipline).
     fn mark_member_action(&mut self) -> Result<AppAction> {
+        if self.in_flight.is_some() {
+            self.update_spinner_status();
+            return Ok(AppAction::None);
+        }
         let Some(team) = self.selected_team_name().map(str::to_owned) else {
             return Ok(AppAction::None);
         };
@@ -1892,6 +2183,7 @@ impl App {
         Ok(AppAction::MarkRecipient {
             team,
             recipient: name,
+            unread_count: member.unread_count,
         })
     }
 
@@ -1962,14 +2254,24 @@ impl App {
     }
 
     fn restore_draft(&mut self, team: &str) -> bool {
-        if self.draft_team.as_deref() != Some(team) {
-            return false;
-        }
-        let Some(draft) = self.draft.take() else {
-            self.draft_team = None;
+        let Some(mut draft) = self.drafts.remove(team) else {
             return false;
         };
-        self.draft_team = None;
+        let from = draft.from_agent().map(str::to_owned);
+        let to = draft.to_agent().map(str::to_owned);
+        if let Ok(roster) = Database::load_roster(&self.paths.teams_dir, team)
+            && !roster.is_empty()
+        {
+            draft.from_index = from
+                .as_ref()
+                .and_then(|name| roster.iter().position(|entry| entry == name))
+                .unwrap_or_default();
+            draft.to_index = to
+                .as_ref()
+                .and_then(|name| roster.iter().position(|entry| entry == name))
+                .unwrap_or_else(|| usize::from(roster.len() > 1));
+            draft.roster = roster;
+        }
         self.composer = Some(draft);
         self.screen = Screen::Composer;
         self.status = StatusLine {
@@ -1980,6 +2282,10 @@ impl App {
     }
 
     fn mark_selected_action(&mut self) -> Result<AppAction> {
+        if self.in_flight.is_some() {
+            self.update_spinner_status();
+            return Ok(AppAction::None);
+        }
         let Some(message) = self.selected_message() else {
             return Ok(AppAction::None);
         };
@@ -1990,19 +2296,35 @@ impl App {
             };
             return Ok(AppAction::None);
         }
+        let team = message.team.clone();
+        let recipient = message.to_agent.clone();
+        let unread_count = self
+            .database
+            .unread_count_for_recipient(&team, &recipient)?;
         Ok(AppAction::MarkRecipient {
-            team: message.team.clone(),
-            recipient: message.to_agent.clone(),
+            team,
+            recipient,
+            unread_count,
         })
     }
 
-    fn mark_team_action(&self) -> Result<AppAction> {
-        let Some(team) = self.selected_team_name() else {
+    fn mark_team_action(&mut self) -> Result<AppAction> {
+        if self.in_flight.is_some() {
+            self.update_spinner_status();
+            return Ok(AppAction::None);
+        }
+        let Some(team) = self.selected_team_name().map(str::to_owned) else {
             return Ok(AppAction::None);
         };
+        let unread_count = self
+            .teams
+            .get(self.selected_team)
+            .map(|summary| summary.unread_count)
+            .unwrap_or_default();
         Ok(AppAction::MarkTeam {
-            team: team.to_owned(),
-            recipients: self.database.unread_recipients(team)?,
+            recipients: self.database.unread_recipients(&team)?,
+            team,
+            unread_count,
         })
     }
 
@@ -2069,7 +2391,6 @@ impl App {
         self.messages = page.messages;
         self.has_more_history = page.has_more;
         self.selected_message = self.messages.len().saturating_sub(1);
-        self.expanded_messages.clear();
         Ok(())
     }
 
@@ -2079,18 +2400,19 @@ impl App {
         self.update_search_status();
     }
 
-    fn handle_search_key(&mut self, key: KeyEvent) -> AppAction {
+    fn handle_search_key(&mut self, key: KeyEvent) -> Result<AppAction> {
         match key.code {
             KeyCode::Esc => {
                 self.clear_search();
-                return AppAction::None;
+                return Ok(AppAction::None);
             }
             KeyCode::Enter => {
                 self.input_mode = InputMode::Normal;
                 if self.search_query.as_deref().is_none_or(str::is_empty) {
                     self.clear_search();
-                    return AppAction::None;
+                    return Ok(AppAction::None);
                 }
+                self.load_database_search_matches()?;
                 if let Some(first) = self
                     .messages
                     .iter()
@@ -2101,7 +2423,7 @@ impl App {
                 } else {
                     self.update_search_status();
                 }
-                return AppAction::None;
+                return Ok(AppAction::None);
             }
             KeyCode::Backspace => {
                 if let Some(query) = self.search_query.as_mut() {
@@ -2117,10 +2439,35 @@ impl App {
                     .get_or_insert_with(String::new)
                     .push(character);
             }
-            _ => return AppAction::None,
+            _ => return Ok(AppAction::None),
         }
         self.update_search_status();
-        AppAction::None
+        Ok(AppAction::None)
+    }
+
+    fn load_database_search_matches(&mut self) -> Result<()> {
+        let Some(team) = self.selected_team_name().map(str::to_owned) else {
+            return Ok(());
+        };
+        let Some(query) = self.search_query.as_deref() else {
+            return Ok(());
+        };
+        let target_id = self
+            .database
+            .first_search_match_id(&team, query, self.member_filter.as_deref())?;
+        let Some(target_id) = target_id else {
+            return Ok(());
+        };
+        while self.has_more_history
+            && !self.messages.iter().any(|message| message.id == target_id)
+        {
+            let previous_len = self.messages.len();
+            self.load_older_history()?;
+            if self.messages.len() == previous_len {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn clear_search(&mut self) {
@@ -2264,7 +2611,9 @@ mod tests {
     use rusqlite::Connection;
     use tempfile::TempDir;
 
-    use super::{App, AppAction, BodySizeLevel, ComposerState, Focus, InputMode, Screen};
+    use super::{
+        App, AppAction, BodySizeLevel, ComposerState, Focus, InFlightOperation, InputMode, Screen,
+    };
     use crate::agents::{AgentFocus, AgentModal, AgentOperation};
     use crate::config::Paths;
     use crate::db::Message;
@@ -2311,6 +2660,7 @@ mod tests {
             scripts_dir: temp.path().join("scripts"),
             audit_script: temp.path().join("agmsg-audit"),
             report_dir: temp.path().join("reports"),
+            state_file: temp.path().join("state.json"),
         })
         .expect("app");
         (temp, app)
@@ -2346,6 +2696,7 @@ mod tests {
             scripts_dir: temp.path().join("scripts"),
             audit_script: temp.path().join("agmsg-audit"),
             report_dir: temp.path().join("reports"),
+            state_file: temp.path().join("state.json"),
         })
         .expect("app");
         (temp, app)
@@ -2449,12 +2800,20 @@ mod tests {
         app.focus = Focus::Room;
         app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE))
             .expect("expand via X");
-        assert!(app.expanded_messages.contains(&message_id));
+        assert!(
+            app.expanded_messages
+                .get("ops")
+                .is_some_and(|ids| ids.contains(&message_id))
+        );
         assert!(!app.body_is_folded(app.selected_message().expect("seed message")));
 
         app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE))
             .expect("collapse via X");
-        assert!(!app.expanded_messages.contains(&message_id));
+        assert!(
+            !app.expanded_messages
+                .get("ops")
+                .is_some_and(|ids| ids.contains(&message_id))
+        );
     }
 
     #[test]
@@ -2934,5 +3293,202 @@ mod tests {
         assert!(app.is_burst_active(now));
         let later = now + crate::notify::BURST_ALERT_DURATION + std::time::Duration::from_secs(1);
         assert!(!app.is_burst_active(later));
+    }
+
+    #[test]
+    fn in_flight_suppresses_duplicate_send_and_mark_and_reports_recipient_scope() {
+        let (_temp, mut app) =
+            fixture_app_with_messages(&[("claude-main", "codex-worker", "unread")]);
+        app.focus = Focus::Room;
+        let mark = app
+            .handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+            .expect("mark action");
+        assert!(matches!(
+            mark,
+            AppAction::MarkRecipient {
+                unread_count: 1,
+                ..
+            }
+        ));
+        assert!(app.start_operation(InFlightOperation::MarkRead));
+        let duplicate = app
+            .handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+            .expect("duplicate mark");
+        assert!(matches!(duplicate, AppAction::None));
+        app.finish_operation();
+        app.complete_mark_read(
+            &CommandResult {
+                success: true,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            "codex-worker",
+            1,
+        )
+        .expect("mark completion");
+        assert_eq!(
+            app.status.text,
+            "marked read: all for codex-worker (1 msgs)"
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+            .expect("compose");
+        app.composer.as_mut().expect("composer").body = "hello".to_owned();
+        let send = app
+            .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .expect("send action");
+        assert!(matches!(send, AppAction::Send(_)));
+        assert!(app.start_operation(InFlightOperation::Send));
+        let duplicate = app
+            .handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .expect("duplicate send");
+        assert!(matches!(duplicate, AppAction::None));
+        assert!(app.advance_spinner());
+        assert!(app.status.text.starts_with("sending... "));
+    }
+
+    #[test]
+    fn robust_navigation_and_database_search_cover_unloaded_history() {
+        let (_temp, mut app) = fixture_app();
+        let connection = Connection::open(&app.paths.db).expect("writable fixture db");
+        for index in 0..215 {
+            let from = if matches!(index, 20 | 150) {
+                "cursor-1"
+            } else {
+                "claude-main"
+            };
+            let body = if index == 0 {
+                "needle outside initial page"
+            } else {
+                "ordinary"
+            };
+            let read_at = (!matches!(index, 20 | 80)).then_some("2026-01-02T00:00:00Z");
+            connection
+                .execute(
+                    "INSERT INTO messages
+                     (team, from_agent, to_agent, body, created_at, read_at)
+                     VALUES ('ops', ?1, 'codex-worker', ?2, ?3, ?4)",
+                    rusqlite::params![from, body, format!("2026-01-01T00:{index:03}:00Z"), read_at],
+                )
+                .expect("insert history");
+        }
+        drop(connection);
+        app.reload_selected_team().expect("reload history");
+        assert_eq!(app.messages.len(), 200);
+
+        app.focus = Focus::Room;
+        app.member_filter = Some("cursor-1".to_owned());
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE))
+            .expect("filtered first");
+        assert_eq!(
+            app.selected_message().expect("first").from_agent,
+            "cursor-1"
+        );
+        let first_cursor_id = app.selected_message().expect("first").id;
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+            .expect("filtered half page up");
+        assert_eq!(
+            app.selected_message().expect("filtered first stays selected").id,
+            first_cursor_id
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE))
+            .expect("filtered last");
+        assert_eq!(app.selected_message().expect("last").from_agent, "cursor-1");
+        assert_ne!(app.selected_message().expect("last").id, first_cursor_id);
+
+        app.member_filter = None;
+        app.selected_message = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
+            .expect("half page down");
+        assert_eq!(app.selected_message, 10);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+            .expect("half page up");
+        assert_eq!(app.selected_message, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE))
+            .expect("next unread");
+        assert_eq!(app.selected_message().expect("unread").read_at, None);
+
+        for key in [
+            KeyCode::Char('/'),
+            KeyCode::Char('n'),
+            KeyCode::Char('e'),
+            KeyCode::Char('e'),
+            KeyCode::Char('d'),
+            KeyCode::Char('l'),
+            KeyCode::Char('e'),
+            KeyCode::Enter,
+        ] {
+            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE))
+                .expect("database search");
+        }
+        assert_eq!(
+            app.selected_message().expect("global hit").body,
+            "needle outside initial page"
+        );
+        assert!(app.messages.len() > 200);
+    }
+
+    #[test]
+    fn fold_state_survives_team_round_trip_and_app_state_restores() {
+        let long_body = "x".repeat(600);
+        let (_temp, mut app) =
+            fixture_app_with_messages(&[("claude-main", "codex-worker", &long_body)]);
+        fs::create_dir_all(app.paths.teams_dir.join("zeta")).expect("zeta team");
+        fs::write(
+            app.paths.teams_dir.join("zeta/config.json"),
+            r#"{"agents":{"claude-main":{},"codex-worker":{}}}"#,
+        )
+        .expect("zeta config");
+        Connection::open(&app.paths.db)
+            .expect("fixture db")
+            .execute(
+                "INSERT INTO messages (team, from_agent, to_agent, body, created_at)
+                 VALUES ('zeta', 'claude-main', 'codex-worker', 'zeta', '2026-01-02T00:00:00Z')",
+                [],
+            )
+            .expect("zeta message");
+        app.refresh_team_summaries().expect("refresh teams");
+
+        app.focus = Focus::Room;
+        let expanded_id = app.selected_message().expect("ops message").id;
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE))
+            .expect("expand");
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE))
+            .expect("next team");
+        assert_eq!(app.selected_team_name(), Some("zeta"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE))
+            .expect("previous team");
+        assert_eq!(app.selected_team_name(), Some("ops"));
+        assert!(
+            app.expanded_messages
+                .get("ops")
+                .is_some_and(|ids| ids.contains(&expanded_id))
+        );
+
+        app.sidebar_pct = 47;
+        app.notify_settings.desktop = false;
+        app.drafts.insert(
+            "ops".to_owned(),
+            ComposerState {
+                roster: vec!["claude-main".to_owned(), "codex-worker".to_owned()],
+                from_index: 0,
+                to_index: 1,
+                body: "saved for ops".to_owned(),
+                cursor: 13,
+            },
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE))
+            .expect("persist zeta as last team");
+        app.save_state().expect("save app state");
+
+        let restored = App::load(app.paths.clone()).expect("restore app state");
+        assert_eq!(restored.sidebar_pct, 47);
+        assert_eq!(restored.selected_team_name(), Some("zeta"));
+        assert!(!restored.notify_settings.desktop);
+        assert_eq!(
+            restored.drafts.get("ops").map(|draft| draft.body.as_str()),
+            Some("saved for ops")
+        );
     }
 }

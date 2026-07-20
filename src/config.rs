@@ -43,6 +43,7 @@ pub struct Paths {
     pub scripts_dir: PathBuf,
     pub audit_script: PathBuf,
     pub report_dir: PathBuf,
+    pub state_file: PathBuf,
 }
 
 impl Paths {
@@ -78,6 +79,7 @@ impl Paths {
                 .clone()
                 .or_else(|| env::var_os("AGMSG_REPORT_DIR").map(PathBuf::from))
                 .unwrap_or_else(|| home.join("tmp")),
+            state_file: home.join(".config/agmsg-tui/state.json"),
         })
     }
 }
