@@ -2,7 +2,10 @@ use std::collections::HashSet;
 use std::fs;
 
 use anyhow::{Context, Result};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 
 use crate::audit::{AuditReport, build_markdown, parse_audit_stdout, report_stamp};
 use crate::config::Paths;
@@ -11,6 +14,7 @@ use crate::db::{
     StaleUnread, TeamSummary, ZombieIdentity,
 };
 use crate::exec::CommandResult;
+use crate::ui::{MouseTarget, SIDEBAR_DEFAULT_PCT, compute_layout, hit_test, resize_pct_from_column};
 
 const HISTORY_PAGE_SIZE: usize = 200;
 const FOLDED_BODY_BYTES: usize = 2_048;
@@ -175,6 +179,10 @@ pub struct App {
     pub audit_team_index: usize,
     pub audit_selected: usize,
     pub audit_detail: Option<String>,
+    /// Sidebar width as a percentage, drag-resizable (`ui::SIDEBAR_MIN_PCT`..=`ui::SIDEBAR_MAX_PCT`).
+    pub sidebar_pct: u16,
+    /// True while a left-button drag started on the resize handle is still held.
+    pub resize_dragging: bool,
 }
 
 impl App {
@@ -210,6 +218,8 @@ impl App {
             audit_team_index: 0,
             audit_selected: 0,
             audit_detail: None,
+            sidebar_pct: SIDEBAR_DEFAULT_PCT,
+            resize_dragging: false,
         };
         app.reload_selected_team()?;
         Ok(app)
@@ -252,6 +262,36 @@ impl App {
             }
             Screen::Audit => self.handle_audit_key(key),
             Screen::Main => self.handle_main_key(key),
+        }
+    }
+
+    /// Mouse handling only touches focus/resize state, so it never needs to
+    /// return an `AppAction` — unlike key handling, no mouse gesture here
+    /// triggers a send/mark-read/audit subprocess.
+    pub fn handle_mouse(&mut self, event: MouseEvent, terminal_area: Rect) {
+        // Composer/Audit/Help screens keep their own keyboard-only nav for now;
+        // mouse focus/resize is scoped to the 3-pane main screen (§1 of the ask).
+        if self.screen != Screen::Main {
+            return;
+        }
+        let layout = compute_layout(terminal_area, self.sidebar_pct);
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                match hit_test(&layout, event.column, event.row) {
+                    MouseTarget::ResizeHandle => self.resize_dragging = true,
+                    MouseTarget::Teams => self.focus = Focus::Teams,
+                    MouseTarget::Members => self.focus = Focus::Members,
+                    MouseTarget::Room => self.focus = Focus::Room,
+                    MouseTarget::None => {}
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.resize_dragging => {
+                self.sidebar_pct = resize_pct_from_column(terminal_area, event.column);
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.resize_dragging = false;
+            }
+            _ => {}
         }
     }
 

@@ -3,8 +3,100 @@ mod composer;
 mod main_screen;
 
 use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
 use crate::app::{App, Screen};
+
+/// Sidebar width as a percentage of the terminal, drag-resizable between
+/// these bounds (requirement: 20%-60%).
+pub const SIDEBAR_MIN_PCT: u16 = 20;
+pub const SIDEBAR_MAX_PCT: u16 = 60;
+pub const SIDEBAR_DEFAULT_PCT: u16 = 30;
+
+/// The regions computed by [`main_screen::render`], recomputed here so mouse
+/// hit-testing in `app.rs` and drawing in `main_screen.rs` never drift apart
+/// (single source of truth instead of two independent Layout calls).
+#[derive(Clone, Copy, Debug)]
+pub struct ScreenLayout {
+    pub sidebar: Rect,
+    pub teams: Rect,
+    pub members: Rect,
+    pub room: Rect,
+    pub status: Rect,
+}
+
+pub fn compute_layout(area: Rect, sidebar_pct: u16) -> ScreenLayout {
+    let sidebar_pct = sidebar_pct.clamp(SIDEBAR_MIN_PCT, SIDEBAR_MAX_PCT);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(area);
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(sidebar_pct),
+            Constraint::Percentage(100 - sidebar_pct),
+        ])
+        .split(rows[0]);
+    let sidebar_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .split(columns[0]);
+    ScreenLayout {
+        sidebar: columns[0],
+        teams: sidebar_rows[0],
+        members: sidebar_rows[1],
+        room: columns[1],
+        status: rows[1],
+    }
+}
+
+/// Which pane (if any) a mouse event landed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseTarget {
+    Teams,
+    Members,
+    Room,
+    /// The 1-cell column between sidebar and room; dragging it resizes.
+    ResizeHandle,
+    None,
+}
+
+pub fn hit_test(layout: &ScreenLayout, column: u16, row: u16) -> MouseTarget {
+    let boundary = layout.sidebar.x + layout.sidebar.width;
+    // boundary-1 covers the sidebar's own right border cell too, so a click
+    // right on either side of the seam still grabs the resize handle.
+    if row >= layout.sidebar.y
+        && row < layout.sidebar.y + layout.sidebar.height
+        && (column == boundary || column + 1 == boundary)
+    {
+        return MouseTarget::ResizeHandle;
+    }
+    if rect_contains(layout.teams, column, row) {
+        return MouseTarget::Teams;
+    }
+    if rect_contains(layout.members, column, row) {
+        return MouseTarget::Members;
+    }
+    if rect_contains(layout.room, column, row) {
+        return MouseTarget::Room;
+    }
+    MouseTarget::None
+}
+
+fn rect_contains(rect: Rect, column: u16, row: u16) -> bool {
+    column >= rect.x && column < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
+}
+
+/// Converts a drag's absolute column back into a sidebar percentage, clamped
+/// to the same [`SIDEBAR_MIN_PCT`, `SIDEBAR_MAX_PCT`] bounds as rendering.
+pub fn resize_pct_from_column(area: Rect, column: u16) -> u16 {
+    if area.width == 0 {
+        return SIDEBAR_DEFAULT_PCT;
+    }
+    let ratio = (column.saturating_sub(area.x) as u32 * 100) / area.width as u32;
+    (ratio as u16).clamp(SIDEBAR_MIN_PCT, SIDEBAR_MAX_PCT)
+}
 
 pub fn render(frame: &mut Frame<'_>, app: &App) {
     match app.screen {

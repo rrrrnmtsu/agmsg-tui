@@ -5,19 +5,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::{App, Focus};
+use crate::highlight::highlight_body;
+
+use super::{ScreenLayout, compute_layout};
 
 pub fn render(frame: &mut Frame<'_>, app: &App) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(1)])
-        .split(frame.area());
-    let sidebar_width = if chunks[0].width >= 80 { 24 } else { 20 };
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(sidebar_width), Constraint::Min(20)])
-        .split(chunks[0]);
-    render_sidebar(frame, app, columns[0]);
-    render_room(frame, app, columns[1]);
+    let layout = compute_layout(frame.area(), app.sidebar_pct);
+    render_sidebar(frame, app, &layout);
+    render_room(frame, app, layout.room);
+    render_resize_handle(frame, &layout);
 
     let status_style = if app.status.is_error {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
@@ -26,11 +22,25 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     };
     frame.render_widget(
         Paragraph::new(app.status.text.as_str()).style(status_style),
-        chunks[1],
+        layout.status,
     );
 }
 
-fn render_sidebar(frame: &mut Frame<'_>, app: &App, area: Rect) {
+/// Dims the seam between sidebar and room so it reads as a draggable handle
+/// rather than just another border line. Drawn last so it wins over both
+/// panes' own border cells at that column.
+fn render_resize_handle(frame: &mut Frame<'_>, layout: &ScreenLayout) {
+    let column = layout.sidebar.x + layout.sidebar.width.saturating_sub(1);
+    let style = Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM);
+    for row in layout.sidebar.y..layout.sidebar.y + layout.sidebar.height {
+        if let Some(cell) = frame.buffer_mut().cell_mut((column, row)) {
+            cell.set_symbol("│").set_style(style);
+        }
+    }
+}
+
+fn render_sidebar(frame: &mut Frame<'_>, app: &App, layout: &ScreenLayout) {
+    let area = layout.sidebar;
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
@@ -136,13 +146,15 @@ fn render_room(frame: &mut Frame<'_>, app: &App, area: Rect) {
             ),
             header_style,
         )));
-        let body = if app.body_is_folded(message) {
-            format!("  [{}B body — Enterで展開]", message.body.len())
+        if app.body_is_folded(message) {
+            lines.push(Line::from(format!(
+                "  [{}B body — Enterで展開]",
+                message.body.len()
+            )));
         } else {
-            format!("  {}", message.body)
-        };
-        for line in body.lines() {
-            lines.push(Line::from(line.to_owned()));
+            for line in highlight_body(&message.body) {
+                lines.push(indent_line(line));
+            }
         }
     }
 
@@ -199,6 +211,14 @@ fn focused_block<'a>(title: &'a str, focused: bool) -> Block<'a> {
 
 fn compact_timestamp(value: &str) -> &str {
     value.get(5..16).unwrap_or(value)
+}
+
+/// Prepends a 2-space indent span without collapsing the syntax-highlighted
+/// spans that follow it into one flat string.
+fn indent_line(line: Line<'static>) -> Line<'static> {
+    let mut spans = vec![Span::raw("  ")];
+    spans.extend(line.spans);
+    Line::from(spans)
 }
 
 pub(super) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {

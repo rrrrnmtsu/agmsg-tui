@@ -5,13 +5,14 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::Parser;
 use crossterm::cursor::Show;
-use crossterm::event::{self, Event};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::{CrosstermBackend, TestBackend};
+use ratatui::layout::Rect;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 
@@ -101,6 +102,11 @@ async fn run_tui(
                         audit_refresh.reset();
                     }
                     execute_action(app, &scripts, &audit_tx, action).await;
+                    needs_draw = true;
+                }
+                Event::Mouse(mouse) => {
+                    let size = terminal.size()?;
+                    app.handle_mouse(mouse, Rect::new(0, 0, size.width, size.height));
                     needs_draw = true;
                 }
                 Event::Resize(_, _) => needs_draw = true,
@@ -195,7 +201,7 @@ async fn execute_action(
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    if let Err(error) = execute!(stdout, EnterAlternateScreen) {
+    if let Err(error) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
         let _ = disable_raw_mode();
         return Err(error.into());
     }
@@ -212,7 +218,7 @@ fn install_panic_hook() {
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture, Show);
 }
 
 struct TerminalGuard;
