@@ -109,7 +109,10 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
             main_screen::render(frame, app);
             main_screen::render_help(frame);
         }
-        Screen::Main => main_screen::render(frame, app),
+        Screen::Main => {
+            main_screen::render(frame, app);
+            main_screen::render_member_info(frame, app);
+        }
     }
 }
 

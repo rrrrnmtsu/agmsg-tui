@@ -1,13 +1,19 @@
+use chrono::{Duration as ChronoDuration, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, Focus};
+use crate::app::{App, Focus, fold_preview};
+use crate::color::agent_color;
 use crate::highlight::highlight_body;
+use crate::timefmt::{format_timestamp, is_within};
 
 use super::{ScreenLayout, compute_layout};
+
+/// MEMBER row is considered "active" for the ● indicator within this window.
+const MEMBER_ACTIVITY_WINDOW: ChronoDuration = ChronoDuration::hours(1);
 
 pub fn render(frame: &mut Frame<'_>, app: &App) {
     let layout = compute_layout(frame.area(), app.sidebar_pct);
@@ -73,10 +79,12 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &App, layout: &ScreenLayout) {
         &mut team_state,
     );
 
+    let now = Utc::now();
     let member_items: Vec<ListItem<'_>> = app
         .members
         .iter()
-        .map(|member| {
+        .enumerate()
+        .map(|(index, member)| {
             let unread = if member.unread_count > 0 {
                 format!(" ●{}", member.unread_count)
             } else {
@@ -87,7 +95,22 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &App, layout: &ScreenLayout) {
                 .as_deref()
                 .and_then(|value| value.get(11..16))
                 .unwrap_or("--:--");
-            ListItem::new(format!("{} {}{}", member.name, last, unread))
+            // Activity dot is only shown on the selected row (per spec: "選択中
+            // member 名の右に") rather than every row, so it reads as detail on
+            // demand instead of one more always-on badge competing with unread counts.
+            let mut suffix = String::new();
+            if index == app.selected_member {
+                let active = member
+                    .last_message_at
+                    .as_deref()
+                    .is_some_and(|created_at| is_within(created_at, now, MEMBER_ACTIVITY_WINDOW));
+                suffix.push(' ');
+                suffix.push(if active { '●' } else { '○' });
+            }
+            if app.member_filter.as_deref() == Some(member.name.as_str()) {
+                suffix.push_str(" [F]");
+            }
+            ListItem::new(format!("{} {}{}{}", member.name, last, unread, suffix))
         })
         .collect();
     let selected_member = (!app.members.is_empty()).then_some(app.selected_member);
@@ -98,7 +121,8 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &App, layout: &ScreenLayout) {
             .highlight_symbol("> ")
             .highlight_style(
                 Style::default()
-                    .fg(Color::Cyan)
+                    .bg(Color::Cyan)
+                    .fg(Color::Black)
                     .add_modifier(Modifier::BOLD),
             ),
         rows[1],
@@ -107,62 +131,68 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &App, layout: &ScreenLayout) {
 }
 
 fn render_room(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let filter_note = app
+        .member_filter
+        .as_deref()
+        .map(|name| format!(" | filter:{name}"))
+        .unwrap_or_default();
     let title = match app.selected_team_name() {
         Some(team) => format!(
-            " agmsg-tui | # {team} | {} members | {} unread ",
+            " agmsg-tui | # {team} | {} members | {} unread{filter_note} ",
             app.members.len(),
             app.total_unread()
         ),
         None => " agmsg-tui | no teams ".to_owned(),
     };
     let block = focused_block(&title, app.focus == Focus::Room);
-    let inner_height = area.height.saturating_sub(2) as usize;
-    let visible_messages = (inner_height / 2).max(1);
-    let start = app
-        .selected_message
-        .saturating_sub(visible_messages.saturating_sub(1));
-    let mut lines = Vec::new();
 
-    for (index, message) in app.messages.iter().enumerate().skip(start) {
-        let selected = index == app.selected_message;
-        let marker = if selected { ">" } else { " " };
-        let read = if message.read_at.is_some() {
-            "✓read"
+    // Every rendered pair passes the active MEMBER filter (§B-2 `F`); with no
+    // filter set this is just `0..len`, so unfiltered behavior is unchanged.
+    let visible: Vec<usize> = (0..app.messages.len())
+        .filter(|&index| app.message_matches_filter(&app.messages[index]))
+        .collect();
+
+    let mut lines = Vec::new();
+    if visible.is_empty() {
+        lines.push(Line::from(if app.member_filter.is_some() {
+            "No messages match the filter."
         } else {
-            "unread"
-        };
-        let timestamp = compact_timestamp(&message.created_at);
-        let header_style = if selected {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        };
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{marker} {timestamp} {} → {} {read}",
-                message.from_agent, message.to_agent
-            ),
-            header_style,
-        )));
-        if app.body_is_folded(message) {
-            lines.push(Line::from(format!(
-                "  [{}B body — Enterで展開]",
-                message.body.len()
-            )));
-        } else {
-            for line in highlight_body(&message.body) {
-                lines.push(indent_line(line));
+            "No messages."
+        }));
+    } else {
+        let selected_pos = visible
+            .iter()
+            .position(|&index| index == app.selected_message)
+            .unwrap_or(visible.len() - 1);
+        // Each message now spans a header line, a blank separator, and N
+        // body lines, so the old "2 lines per message" heuristic no longer
+        // holds; ~3 lines/message keeps recent history in view without
+        // needing exact wrap-aware math (Paragraph handles overflow anyway).
+        let inner_height = area.height.saturating_sub(2) as usize;
+        let visible_count = (inner_height / 3).max(1);
+        let start_pos = selected_pos.saturating_sub(visible_count.saturating_sub(1));
+        let now = Utc::now();
+        let divider = "─".repeat(area.width.saturating_sub(2).max(1) as usize);
+
+        for (rendered, &index) in visible.iter().enumerate().skip(start_pos) {
+            if rendered != start_pos {
+                lines.push(Line::from(Span::styled(
+                    divider.clone(),
+                    Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM),
+                )));
             }
+            let message = &app.messages[index];
+            let selected = index == app.selected_message;
+            push_message_header(&mut lines, app, message, selected, now);
+            lines.push(Line::from(""));
+            push_message_body(&mut lines, app, message);
         }
     }
 
-    if lines.is_empty() {
-        lines.push(Line::from("No messages."));
-    }
     let footer = Line::from(vec![
-        Span::raw("  [c:compose] [r:read] [R:read-all] [Ctrl-A:audit] "),
+        Span::raw(
+            "  [c:compose] [r:read] [R:read-all] [X:fold] [Ctrl-A:audit] [I:info] [F:filter] [M:mark] ",
+        ),
         Span::styled("[?:help]", Style::default().fg(Color::DarkGray)),
     ]);
     lines.push(footer);
@@ -172,6 +202,75 @@ fn render_room(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .wrap(Wrap { trim: false }),
         area,
     );
+}
+
+/// `[time] from → to [●unread]`, left-margined with `>` when this is the
+/// selected message or `▏` when it's the current identity's own message —
+/// the two markers never compete for the same row since a message can't be
+/// both the cursor position's neighbor and "not selected" at once.
+fn push_message_header(
+    lines: &mut Vec<Line<'static>>,
+    app: &App,
+    message: &crate::db::Message,
+    selected: bool,
+    now: chrono::DateTime<Utc>,
+) {
+    let lead = if selected {
+        "> "
+    } else if app.is_own_message(message) {
+        "▏ "
+    } else {
+        "  "
+    };
+    let lead_style = if selected {
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let mut spans = vec![
+        Span::styled(lead, lead_style),
+        Span::styled(
+            format!("[{}]", format_timestamp(&message.created_at, now)),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            message.from_agent.clone(),
+            Style::default()
+                .fg(agent_color(&message.from_agent))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" → ", Style::default().fg(Color::DarkGray)),
+        Span::styled(message.to_agent.clone(), Style::default().fg(Color::DarkGray)),
+    ];
+    if message.read_at.is_none() {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            "●",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    }
+    lines.push(Line::from(spans));
+}
+
+/// Full body when short or already expanded; otherwise the first
+/// `FOLD_PREVIEW_LINES` lines plus a trim note (`X` toggles between the two,
+/// tracked per message id in `App::expanded_messages`).
+fn push_message_body(lines: &mut Vec<Line<'static>>, app: &App, message: &crate::db::Message) {
+    if app.body_is_folded(message) {
+        let (preview, trimmed_chars) = fold_preview(&message.body);
+        for line in highlight_body(&preview) {
+            lines.push(indent_line(line));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("  [... {trimmed_chars} chars trimmed, press X to expand]"),
+            Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+        )));
+    } else {
+        for line in highlight_body(&message.body) {
+            lines.push(indent_line(line));
+        }
+    }
 }
 
 pub fn render_help(frame: &mut Frame<'_>) {
@@ -209,8 +308,27 @@ fn focused_block<'a>(title: &'a str, focused: bool) -> Block<'a> {
         .border_style(style)
 }
 
-fn compact_timestamp(value: &str) -> &str {
-    value.get(5..16).unwrap_or(value)
+/// `I` on the MEMBER column: agent/registration/traffic card, centered over
+/// whatever screen is behind it. No-ops when `app.member_info` is `None` so
+/// callers can invoke it unconditionally every frame.
+pub fn render_member_info(frame: &mut Frame<'_>, app: &App) {
+    let Some(info) = app.member_info.as_deref() else {
+        return;
+    };
+    let area = centered_rect(56, 46, frame.area());
+    frame.render_widget(Clear, area);
+    let lines: Vec<Line<'_>> = info.split('\n').map(Line::from).collect();
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" member info (Esc/I to close) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan)),
+            )
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 /// Prepends a 2-space indent span without collapsing the syntax-highlighted

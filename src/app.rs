@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::env;
 use std::fs;
 
 use anyhow::{Context, Result};
@@ -17,7 +18,12 @@ use crate::exec::CommandResult;
 use crate::ui::{MouseTarget, SIDEBAR_DEFAULT_PCT, compute_layout, hit_test, resize_pct_from_column};
 
 const HISTORY_PAGE_SIZE: usize = 200;
-const FOLDED_BODY_BYTES: usize = 2_048;
+/// Body length (in chars, not bytes — folding is about visual line count,
+/// not wire size) past which the room pane shows a bounded preview instead
+/// of the full message. Separate from `BODY_WARN_BYTES`/`BODY_BLOCK_BYTES`,
+/// which gate what the *composer* is willing to send.
+pub const FOLD_CHAR_THRESHOLD: usize = 500;
+pub const FOLD_PREVIEW_LINES: usize = 20;
 pub const BODY_WARN_BYTES: usize = 2_048;
 pub const BODY_BLOCK_BYTES: usize = 4_096;
 
@@ -183,6 +189,16 @@ pub struct App {
     pub sidebar_pct: u16,
     /// True while a left-button drag started on the resize handle is still held.
     pub resize_dragging: bool,
+    /// This session's own agent name, sourced from `AGMSG_IDENTITY` — used
+    /// only for the self-message `▏` marker and as the composer's default
+    /// `from` when opened via the MEMBER column's Enter action. `None` just
+    /// means neither of those get a default; nothing else depends on it.
+    pub current_identity: Option<String>,
+    /// When set, the room pane shows only messages where this agent is
+    /// sender or recipient. Toggled by `F` on the selected MEMBER row.
+    pub member_filter: Option<String>,
+    /// Rendered text for the MEMBER info popup (`I` key); `None` = closed.
+    pub member_info: Option<String>,
 }
 
 impl App {
@@ -220,6 +236,9 @@ impl App {
             audit_detail: None,
             sidebar_pct: SIDEBAR_DEFAULT_PCT,
             resize_dragging: false,
+            current_identity: env::var("AGMSG_IDENTITY").ok(),
+            member_filter: None,
+            member_info: None,
         };
         app.reload_selected_team()?;
         Ok(app)
@@ -242,7 +261,23 @@ impl App {
     }
 
     pub fn body_is_folded(&self, message: &Message) -> bool {
-        message.body.len() > FOLDED_BODY_BYTES && !self.expanded_messages.contains(&message.id)
+        message.body.chars().count() > FOLD_CHAR_THRESHOLD
+            && !self.expanded_messages.contains(&message.id)
+    }
+
+    /// `true` when `message` should count as "mine" for the self-message
+    /// `▏` marker — only meaningful once `current_identity` is set.
+    pub fn is_own_message(&self, message: &Message) -> bool {
+        self.current_identity.as_deref() == Some(message.from_agent.as_str())
+    }
+
+    /// `true` when `message` should be visible under the active MEMBER
+    /// filter (`F` key); always `true` when no filter is set.
+    pub fn message_matches_filter(&self, message: &Message) -> bool {
+        match &self.member_filter {
+            None => true,
+            Some(name) => message.from_agent == *name || message.to_agent == *name,
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Result<AppAction> {
@@ -483,11 +518,30 @@ impl App {
     }
 
     fn handle_main_key(&mut self, key: KeyEvent) -> Result<AppAction> {
+        // Modal: the MEMBER info popup swallows everything except its own
+        // close keys, same as the audit detail popup does in handle_audit_key.
+        if self.member_info.is_some() {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('I')) {
+                self.member_info = None;
+            }
+            return Ok(AppAction::None);
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('a') {
             return self.open_audit();
         }
+        if key.code == KeyCode::Esc {
+            if self.member_filter.is_some() {
+                self.member_filter = None;
+                self.status = StatusLine {
+                    text: "filter cleared".to_owned(),
+                    is_error: false,
+                };
+                return Ok(AppAction::None);
+            }
+            return Ok(AppAction::Quit);
+        }
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => return Ok(AppAction::Quit),
+            KeyCode::Char('q') => return Ok(AppAction::Quit),
             KeyCode::Tab => self.focus = self.focus_next(),
             KeyCode::BackTab => self.focus = self.focus_previous(),
             KeyCode::Char('j') | KeyCode::Down => self.move_down(),
@@ -499,6 +553,10 @@ impl App {
             KeyCode::Char('r') => return self.mark_selected_action(),
             KeyCode::Char('R') => return self.mark_team_action(),
             KeyCode::Char('a') => return self.open_audit(),
+            KeyCode::Char('x') | KeyCode::Char('X') => self.toggle_message_fold(),
+            KeyCode::Char('I') => self.toggle_member_info()?,
+            KeyCode::Char('F') => self.toggle_member_filter(),
+            KeyCode::Char('M') => return self.mark_member_action(),
             KeyCode::Char('?') => self.screen = Screen::Help,
             _ => {}
         }
@@ -730,8 +788,9 @@ impl App {
                     (self.selected_member + 1).min(self.members.len().saturating_sub(1));
             }
             Focus::Room => {
-                self.selected_message =
-                    (self.selected_message + 1).min(self.messages.len().saturating_sub(1));
+                if let Some(next) = self.next_matching_message(self.selected_message, 1) {
+                    self.selected_message = next;
+                }
             }
         }
     }
@@ -743,9 +802,35 @@ impl App {
             Focus::Room if self.selected_message == 0 && self.has_more_history => {
                 self.load_older_history()?;
             }
-            Focus::Room => self.selected_message = self.selected_message.saturating_sub(1),
+            Focus::Room => {
+                if let Some(previous) = self.next_matching_message(self.selected_message, -1) {
+                    self.selected_message = previous;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Walks `self.messages` from `from` in `step` direction (+1/-1) to the
+    /// next index that passes the active MEMBER filter. With no filter set
+    /// this degenerates to a plain bounds-checked step, so j/k behavior is
+    /// unchanged when `F` hasn't been pressed.
+    fn next_matching_message(&self, from: usize, step: isize) -> Option<usize> {
+        let len = self.messages.len();
+        if len == 0 {
+            return None;
+        }
+        let mut index = from as isize;
+        loop {
+            index += step;
+            if index < 0 || index as usize >= len {
+                return None;
+            }
+            let candidate = index as usize;
+            if self.message_matches_filter(&self.messages[candidate]) {
+                return Some(candidate);
+            }
+        }
     }
 
     fn move_first(&mut self) {
@@ -767,18 +852,147 @@ impl App {
     fn activate_selection(&mut self) -> Result<()> {
         match self.focus {
             Focus::Teams => self.reload_selected_team()?,
-            Focus::Room => {
-                if let Some(message) = self.selected_message()
-                    && message.body.len() > FOLDED_BODY_BYTES
-                {
-                    let id = message.id;
-                    if !self.expanded_messages.remove(&id) {
-                        self.expanded_messages.insert(id);
-                    }
-                }
-            }
-            Focus::Members => {}
+            Focus::Room => self.toggle_message_fold(),
+            Focus::Members => self.open_composer_for_member()?,
         }
+        Ok(())
+    }
+
+    /// Shared by Enter (Room focus) and the dedicated `X` key — both mean
+    /// "toggle this message's fold state", so they share one code path
+    /// instead of two copies of the same threshold check.
+    fn toggle_message_fold(&mut self) {
+        let Some(message) = self.selected_message() else {
+            return;
+        };
+        if message.body.chars().count() <= FOLD_CHAR_THRESHOLD {
+            return;
+        }
+        let id = message.id;
+        if !self.expanded_messages.remove(&id) {
+            self.expanded_messages.insert(id);
+        }
+    }
+
+    /// Enter on the MEMBER column: open the composer pre-addressed to the
+    /// selected member, defaulting `from` to `current_identity` when it's
+    /// present in the roster (falls back to roster[0], same default `c`
+    /// already uses for an unset `to`).
+    fn open_composer_for_member(&mut self) -> Result<()> {
+        let Some(team) = self.selected_team_name().map(str::to_owned) else {
+            return Ok(());
+        };
+        let Some(member) = self.members.get(self.selected_member) else {
+            return Ok(());
+        };
+        let member_name = member.name.clone();
+        let roster = Database::load_roster(&self.paths.teams_dir, &team)?;
+        if roster.is_empty() {
+            self.status = StatusLine {
+                text: "selected team has no roster".to_owned(),
+                is_error: true,
+            };
+            return Ok(());
+        }
+        let to_index = roster
+            .iter()
+            .position(|name| name == &member_name)
+            .unwrap_or(0);
+        let from_index = self
+            .current_identity
+            .as_deref()
+            .and_then(|identity| roster.iter().position(|name| name == identity))
+            .unwrap_or(0);
+        self.composer = Some(ComposerState {
+            roster,
+            from_index,
+            to_index,
+            body: String::new(),
+            cursor: 0,
+        });
+        self.screen = Screen::Composer;
+        Ok(())
+    }
+
+    /// `F` on the MEMBER column: filter the room to messages where the
+    /// selected member is sender or recipient. Re-pressing on the same
+    /// member clears it — a toggle, not a stack.
+    fn toggle_member_filter(&mut self) {
+        let Some(member) = self.members.get(self.selected_member) else {
+            return;
+        };
+        let name = member.name.clone();
+        if self.member_filter.as_deref() == Some(name.as_str()) {
+            self.member_filter = None;
+            self.status = StatusLine {
+                text: "filter cleared".to_owned(),
+                is_error: false,
+            };
+        } else {
+            self.status = StatusLine {
+                text: format!("filter: {name}"),
+                is_error: false,
+            };
+            self.member_filter = Some(name);
+        }
+    }
+
+    /// `M` on the MEMBER column: mark every unread message addressed to the
+    /// selected member as read, delegated to inbox.sh like every other
+    /// mark-read path in this app (memory: agmsg write-path discipline).
+    fn mark_member_action(&mut self) -> Result<AppAction> {
+        let Some(team) = self.selected_team_name().map(str::to_owned) else {
+            return Ok(AppAction::None);
+        };
+        let Some(member) = self.members.get(self.selected_member) else {
+            return Ok(AppAction::None);
+        };
+        let name = member.name.clone();
+        if member.unread_count == 0 {
+            self.status = StatusLine {
+                text: format!("{name} has no unread"),
+                is_error: false,
+            };
+            return Ok(AppAction::None);
+        }
+        Ok(AppAction::MarkRecipient {
+            team,
+            recipient: name,
+        })
+    }
+
+    /// `I` on the MEMBER column: build (or close, if already open) the info
+    /// popup. Registration details come from `config.json`; traffic/unread
+    /// counts come straight from the DB — same sources `member_summaries`
+    /// and `agent_registration` already expose, just assembled for display.
+    fn toggle_member_info(&mut self) -> Result<()> {
+        if self.member_info.is_some() {
+            self.member_info = None;
+            return Ok(());
+        }
+        let Some(team) = self.selected_team_name().map(str::to_owned) else {
+            return Ok(());
+        };
+        let Some(member) = self.members.get(self.selected_member).cloned() else {
+            return Ok(());
+        };
+        let registration = Database::agent_registration(&self.paths.teams_dir, &team, &member.name)?;
+        let (sent, received) = self
+            .database
+            .agent_traffic_counts(&team, &member.name, ANALYTICS_WINDOW_DAYS)?;
+        let (agent_type, project) = registration
+            .map(|registration| (registration.agent_type, registration.project))
+            .unwrap_or_else(|| ("-".to_owned(), "-".to_owned()));
+        self.member_info = Some(format!(
+            "Agent: {}\nCli-type: {}\nProject: {}\nLast seen: {}\nSent (30d): {}\nReceived (30d): {}\nUnread (all-time): {}",
+            member.name,
+            agent_type,
+            project,
+            member.last_message_at.as_deref().unwrap_or("-"),
+            sent,
+            received,
+            member.unread_count,
+        ));
         Ok(())
     }
 
@@ -913,6 +1127,20 @@ fn next_index(current: usize, length: usize) -> usize {
     }
 }
 
+/// First `FOLD_PREVIEW_LINES` lines of a folded body, plus how many
+/// characters were left out. Splits on raw `\n` (not `highlight_body`'s
+/// output) so the char count in the trim note matches what `X` actually
+/// reveals, independent of how syntect/ratatui end up wrapping it.
+pub fn fold_preview(body: &str) -> (String, usize) {
+    let preview: String = body
+        .split('\n')
+        .take(FOLD_PREVIEW_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed_chars = body.chars().count().saturating_sub(preview.chars().count());
+    (preview, trimmed_chars)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -921,8 +1149,53 @@ mod tests {
     use rusqlite::Connection;
     use tempfile::TempDir;
 
-    use super::{App, AppAction, BodySizeLevel, ComposerState, Screen};
+    use super::{App, AppAction, BodySizeLevel, ComposerState, Focus, Screen};
     use crate::config::Paths;
+
+    fn fixture_app_with_messages(rows: &[(&str, &str, &str)]) -> (TempDir, App) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = temp.path().join("messages.db");
+        let connection = Connection::open(&db).expect("db");
+        connection
+            .execute_batch(
+                "CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    team TEXT NOT NULL,
+                    from_agent TEXT NOT NULL,
+                    to_agent TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    read_at TEXT
+                );",
+            )
+            .expect("schema");
+        for (index, (from, to, body)) in rows.iter().enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO messages (team, from_agent, to_agent, body, created_at)
+                     VALUES ('ops', ?1, ?2, ?3, ?4)",
+                    rusqlite::params![from, to, body, format!("2026-01-01T00:{index:02}:00Z")],
+                )
+                .expect("insert message");
+        }
+        drop(connection);
+        let teams_dir = temp.path().join("teams");
+        fs::create_dir_all(teams_dir.join("ops")).expect("team dir");
+        fs::write(
+            teams_dir.join("ops/config.json"),
+            r#"{"agents":{"claude-main":{},"codex-worker":{},"cursor-1":{}}}"#,
+        )
+        .expect("config");
+        let app = App::load(Paths {
+            db,
+            teams_dir,
+            scripts_dir: temp.path().join("scripts"),
+            audit_script: temp.path().join("agmsg-audit"),
+            report_dir: temp.path().join("reports"),
+        })
+        .expect("app");
+        (temp, app)
+    }
 
     fn fixture_app() -> (TempDir, App) {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1007,5 +1280,61 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
             .expect("back");
         assert_eq!(app.screen, Screen::Main);
+    }
+
+    #[test]
+    fn member_filter_toggle_restricts_room_navigation_to_matching_messages() {
+        let (_temp, mut app) = fixture_app_with_messages(&[
+            ("claude-main", "codex-worker", "hello"),
+            ("cursor-1", "codex-worker", "unrelated"),
+            ("codex-worker", "claude-main", "reply"),
+        ]);
+        app.focus = Focus::Members;
+        app.selected_member = app
+            .members
+            .iter()
+            .position(|member| member.name == "cursor-1")
+            .expect("cursor-1 present in roster");
+        app.handle_key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::NONE))
+            .expect("toggle filter on");
+        assert_eq!(app.member_filter.as_deref(), Some("cursor-1"));
+
+        app.focus = Focus::Room;
+        app.selected_message = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
+            .expect("move down under filter");
+        let selected = app.selected_message().expect("a message stays selected");
+        assert!(
+            selected.from_agent == "cursor-1" || selected.to_agent == "cursor-1",
+            "j should skip messages that don't involve the filtered member"
+        );
+
+        app.focus = Focus::Members;
+        app.handle_key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::NONE))
+            .expect("toggle filter off");
+        assert!(app.member_filter.is_none(), "re-pressing F clears the filter");
+    }
+
+    #[test]
+    fn body_fold_state_toggles_via_x_key_and_tracks_by_message_id() {
+        let long_body = format!("{}{}", "line\n".repeat(30), "x".repeat(600));
+        let (_temp, mut app) =
+            fixture_app_with_messages(&[("claude-main", "codex-worker", &long_body)]);
+        let message_id = app.selected_message().expect("seed message").id;
+        assert!(app.body_is_folded(app.selected_message().expect("seed message")));
+
+        let (preview, trimmed) = super::fold_preview(&long_body);
+        assert!(trimmed > 0, "a >500-char body must report trimmed chars");
+        assert!(preview.split('\n').count() <= super::FOLD_PREVIEW_LINES);
+
+        app.focus = Focus::Room;
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE))
+            .expect("expand via X");
+        assert!(app.expanded_messages.contains(&message_id));
+        assert!(!app.body_is_folded(app.selected_message().expect("seed message")));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE))
+            .expect("collapse via X");
+        assert!(!app.expanded_messages.contains(&message_id));
     }
 }

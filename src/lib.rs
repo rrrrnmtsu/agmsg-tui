@@ -1,8 +1,10 @@
 pub mod app;
 pub mod audit;
+pub mod color;
 pub mod config;
 pub mod db;
 pub mod exec;
 pub mod highlight;
 pub mod poll;
+pub mod timefmt;
 pub mod ui;

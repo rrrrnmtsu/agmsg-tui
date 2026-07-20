@@ -91,6 +91,16 @@ struct TeamConfig {
     agents: BTreeMap<String, Value>,
 }
 
+/// First `registrations[0]` entry for an agent in a team's `config.json`,
+/// used by the MEMBER info popup (I key). We only ever show one
+/// registration even if an agent has several (e.g. cursor + claude-code on
+/// the same repo) — the popup is a quick-glance card, not a full dump.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRegistration {
+    pub agent_type: String,
+    pub project: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Database {
     path: PathBuf,
@@ -175,6 +185,73 @@ impl Database {
         let config: TeamConfig = serde_json::from_str(&content)
             .with_context(|| format!("roster JSONが不正です: {}", path.display()))?;
         Ok(config.agents.into_keys().collect())
+    }
+
+    /// Reads `agents.<agent>.registrations[0]` straight out of `config.json`
+    /// via `serde_json::Value` instead of extending `TeamConfig` — the
+    /// popup only needs two fields and doesn't care about the rest of the
+    /// registration shape, so a typed struct would just be schema drift risk.
+    pub fn agent_registration(
+        teams_dir: &Path,
+        team: &str,
+        agent: &str,
+    ) -> Result<Option<AgentRegistration>> {
+        let path = teams_dir.join(team).join("config.json");
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("rosterを読めません: {}", path.display()))?;
+        let value: Value = serde_json::from_str(&content)
+            .with_context(|| format!("roster JSONが不正です: {}", path.display()))?;
+        let registration = value
+            .get("agents")
+            .and_then(|agents| agents.get(agent))
+            .and_then(|entry| entry.get("registrations"))
+            .and_then(|registrations| registrations.get(0));
+        Ok(registration.map(|registration| AgentRegistration {
+            agent_type: registration
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+                .to_owned(),
+            project: registration
+                .get("project")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+                .to_owned(),
+        }))
+    }
+
+    /// Sent/received message counts for one agent within `window_days`,
+    /// scoped to `team`. Feeds the "Sent (30d)" / "Received (30d)" lines
+    /// in the MEMBER info popup.
+    pub fn agent_traffic_counts(
+        &self,
+        team: &str,
+        agent: &str,
+        window_days: u32,
+    ) -> Result<(usize, usize)> {
+        let connection = self.connect()?;
+        let window = format!("-{window_days} days");
+        let sent: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE team = ?1 AND from_agent = ?2
+               AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?3)",
+            params![team, agent, window],
+            |row| row.get(0),
+        )?;
+        let received: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE team = ?1 AND to_agent = ?2
+               AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?3)",
+            params![team, agent, window],
+            |row| row.get(0),
+        )?;
+        Ok((
+            usize::try_from(sent).unwrap_or_default(),
+            usize::try_from(received).unwrap_or_default(),
+        ))
     }
 
     pub fn member_summaries(&self, teams_dir: &Path, team: &str) -> Result<Vec<MemberSummary>> {
