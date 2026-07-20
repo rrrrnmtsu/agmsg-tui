@@ -136,9 +136,14 @@ fn render_room(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .as_deref()
         .map(|name| format!(" | filter:{name}"))
         .unwrap_or_default();
+    let search_note = app
+        .search_query
+        .as_deref()
+        .map(|query| format!(" | /:{query}"))
+        .unwrap_or_default();
     let title = match app.selected_team_name() {
         Some(team) => format!(
-            " agmsg-tui | # {team} | {} members | {} unread{filter_note} ",
+            " agmsg-tui | # {team} | {} members | {} unread{filter_note}{search_note} ",
             app.members.len(),
             app.total_unread()
         ),
@@ -146,19 +151,21 @@ fn render_room(frame: &mut Frame<'_>, app: &App, area: Rect) {
     };
     let block = focused_block(&title, app.focus == Focus::Room);
 
-    // Every rendered pair passes the active MEMBER filter (§B-2 `F`); with no
-    // filter set this is just `0..len`, so unfiltered behavior is unchanged.
+    // Member and search filters compose with AND; with neither set this is
+    // simply `0..len`, so normal room rendering is unchanged.
     let visible: Vec<usize> = (0..app.messages.len())
-        .filter(|&index| app.message_matches_filter(&app.messages[index]))
+        .filter(|&index| app.message_matches_filters(&app.messages[index]))
         .collect();
 
     let mut lines = Vec::new();
     if visible.is_empty() {
-        lines.push(Line::from(if app.member_filter.is_some() {
-            "No messages match the filter."
-        } else {
-            "No messages."
-        }));
+        lines.push(Line::from(
+            if app.member_filter.is_some() || app.search_query.is_some() {
+                "No messages match the active filter."
+            } else {
+                "No messages."
+            },
+        ));
     } else {
         let selected_pos = visible
             .iter()
@@ -190,10 +197,8 @@ fn render_room(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
 
     let footer = Line::from(vec![
-        Span::raw(
-            "  [c:compose] [r:read] [R:read-all] [X:fold] [Ctrl-A:audit] [I:info] [F:filter] [M:mark] ",
-        ),
-        Span::styled("[?:help]", Style::default().fg(Color::DarkGray)),
+        Span::raw("  [c][r][R][/][?:help]  "),
+        Span::styled("details: ?", Style::default().fg(Color::DarkGray)),
     ]);
     lines.push(footer);
     frame.render_widget(
@@ -274,25 +279,64 @@ fn push_message_body(lines: &mut Vec<Line<'static>>, app: &App, message: &crate:
 }
 
 pub fn render_help(frame: &mut Frame<'_>) {
-    let area = centered_rect(68, 70, frame.area());
+    let area = centered_rect(80, 80, frame.area());
     frame.render_widget(Clear, area);
-    let text = vec![
-        Line::from("j/k: move or scroll    g/G: first/latest"),
-        Line::from("Tab/Shift-Tab: focus   Enter: open/expand"),
-        Line::from("c: compose             r/R: read/read-all"),
-        Line::from("Ctrl-A/a: audit        Audit Tab: main"),
-        Line::from("q/Esc: quit             ?: close help"),
-        Line::from(""),
-        Line::from("Audit: R=refresh, h/l=team, D/M=action, E=export"),
-        Line::from("Composer: Tab=from, Shift-Tab=to, Ctrl-S=send"),
-        Line::from("Ctrl-A/E/W and arrows edit the body."),
+    let block = Block::default()
+        .title(" help — Main Esc=clear only | q=quit ")
+        .borders(Borders::ALL);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(inner);
+    let main = vec![
+        Line::from("MAIN / ROOM"),
+        Line::from("j/k       move / scroll"),
+        Line::from("g/G       first / latest"),
+        Line::from("Tab/S-Tab focus next / previous"),
+        Line::from("Enter     open / fold"),
+        Line::from("c         compose"),
+        Line::from("r/R       read / read all"),
+        Line::from("/         search"),
+        Line::from("n/N       next / prev match"),
+        Line::from("y         yank full body"),
+        Line::from("X         fold / unfold"),
+        Line::from("a/Ctrl-A  audit"),
+        Line::from("?         help"),
+        Line::from("q         quit immediately"),
+        Line::from("Esc       clear / close only"),
+    ];
+    let contexts = vec![
+        Line::from("MEMBERS"),
+        Line::from("Enter compose | I info"),
+        Line::from("F filter | M mark unread"),
+        Line::from("Esc close info popup"),
+        Line::from("COMPOSER"),
+        Line::from("Tab/S-Tab from / to"),
+        Line::from("arrows Home/End edit"),
+        Line::from("Ctrl-A/E/W edit"),
+        Line::from("Ctrl-K clear draft"),
+        Line::from("Ctrl-S send"),
+        Line::from("Esc save draft"),
+        Line::from("AUDIT"),
+        Line::from("R refresh | h/l team"),
+        Line::from("j/k select | Enter detail"),
+        Line::from("D reset cmd | M mark unread"),
+        Line::from("E export | Tab/Ctrl-A main"),
+        Line::from("POPUP Esc/Enter/q close"),
     ];
     frame.render_widget(
-        Paragraph::new(text)
-            .block(Block::default().title(" help ").borders(Borders::ALL))
+        Paragraph::new(main)
             .alignment(Alignment::Left)
             .wrap(Wrap { trim: false }),
-        area,
+        columns[0],
+    );
+    frame.render_widget(
+        Paragraph::new(contexts)
+            .alignment(Alignment::Left)
+            .wrap(Wrap { trim: false }),
+        columns[1],
     );
 }
 

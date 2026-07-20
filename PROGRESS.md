@@ -1,5 +1,10 @@
 # Progress
 
+- 2026-07-20: Phase 6 S6-1〜S6-4（検索、Esc guard/draft、help/footer、OSC 52 yank）を実装。
+- 2026-07-20: 53/53 tests、clippy `-D warnings`、release build warning zero、80x24 main/help snapshotを確認。
+- 2026-07-20: 実DB 5 teams / 754 messages。80x24 startup probe 10回は平均 6.246ms。
+- 2026-07-20: PTY実操作でOSC 52 `cGhhc2U2LXlhbmstY2hlY2s=` と `yanked 17 chars` を確認。sandbox制約でtmux socketとpasteboard接続は不可。
+
 - 2026-07-20: 要件書、`check-inbox.sh`、`inbox.sh`、実DB schema、roster JSON を確認。
 - 2026-07-20: sandbox 制約により指定先へ初期化できず、許可済み staging path に repository を作成。
 - 2026-07-20: Phase 1 の DB query / subprocess / live poll 層を実装中。

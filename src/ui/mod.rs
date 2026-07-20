@@ -173,6 +173,53 @@ mod tests {
     }
 
     #[test]
+    fn help_snapshot_covers_phase_six_keys_and_draft_at_80_by_24() {
+        let temp = tempdir().expect("tempdir");
+        let db_path = temp.path().join("messages.db");
+        Connection::open(&db_path)
+            .expect("fixture db")
+            .execute_batch(
+                "CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    team TEXT NOT NULL,
+                    from_agent TEXT NOT NULL,
+                    to_agent TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    read_at TEXT
+                );",
+            )
+            .expect("schema");
+        let teams_dir = temp.path().join("teams");
+        fs::create_dir_all(teams_dir.join("ops-hub")).expect("team dir");
+        fs::write(
+            teams_dir.join("ops-hub/config.json"),
+            r#"{"agents":{"codex":{},"claude":{}}}"#,
+        )
+        .expect("config");
+        let mut app = App::load(Paths {
+            db: db_path,
+            teams_dir,
+            scripts_dir: temp.path().join("scripts"),
+            audit_script: temp.path().join("agmsg-audit"),
+            report_dir: temp.path().join("reports"),
+        })
+        .expect("app");
+        app.screen = Screen::Help;
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|frame| render(frame, &app)).expect("draw");
+        let snapshot = terminal.backend().to_string();
+        for needle in ["/", "X", "F", "M", "draft"] {
+            assert!(
+                snapshot.contains(needle),
+                "help snapshot missing {needle:?}"
+            );
+        }
+        assert!(snapshot.contains("Main Esc=clear only | q=quit"));
+    }
+
+    #[test]
     fn audit_renders_at_80_by_24() {
         let temp = tempdir().expect("tempdir");
         let db_path = temp.path().join("messages.db");

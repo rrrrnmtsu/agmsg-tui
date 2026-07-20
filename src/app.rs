@@ -42,6 +42,12 @@ pub enum Screen {
     Help,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputMode {
+    Normal,
+    Search,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StatusLine {
     pub text: String,
@@ -153,6 +159,7 @@ pub enum AppAction {
     },
     RefreshAudit,
     ExportReport,
+    Yank(String),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,7 +180,10 @@ pub struct App {
     pub selected_message: usize,
     pub focus: Focus,
     pub screen: Screen,
+    pub input_mode: InputMode,
     pub composer: Option<ComposerState>,
+    pub draft: Option<ComposerState>,
+    pub draft_team: Option<String>,
     pub status: StatusLine,
     pub has_more_history: bool,
     pub expanded_messages: HashSet<i64>,
@@ -197,6 +207,9 @@ pub struct App {
     /// When set, the room pane shows only messages where this agent is
     /// sender or recipient. Toggled by `F` on the selected MEMBER row.
     pub member_filter: Option<String>,
+    /// Case-insensitive in-memory search over the loaded message fields.
+    /// `Some("")` is used only while the search prompt is initially empty.
+    pub search_query: Option<String>,
     /// Rendered text for the MEMBER info popup (`I` key); `None` = closed.
     pub member_info: Option<String>,
 }
@@ -219,7 +232,10 @@ impl App {
             selected_message: 0,
             focus: Focus::Teams,
             screen: Screen::Main,
+            input_mode: InputMode::Normal,
             composer: None,
+            draft: None,
+            draft_team: None,
             status: StatusLine {
                 text: "ready".to_owned(),
                 is_error: false,
@@ -238,6 +254,7 @@ impl App {
             resize_dragging: false,
             current_identity: env::var("AGMSG_IDENTITY").ok(),
             member_filter: None,
+            search_query: None,
             member_info: None,
         };
         app.reload_selected_team()?;
@@ -260,6 +277,11 @@ impl App {
         self.messages.get(self.selected_message)
     }
 
+    /// The yank source is the model's full body, never the folded rendering.
+    pub fn selected_message_body(&self) -> Option<&str> {
+        self.selected_message().map(|message| message.body.as_str())
+    }
+
     pub fn body_is_folded(&self, message: &Message) -> bool {
         message.body.chars().count() > FOLD_CHAR_THRESHOLD
             && !self.expanded_messages.contains(&message.id)
@@ -278,6 +300,23 @@ impl App {
             None => true,
             Some(name) => message.from_agent == *name || message.to_agent == *name,
         }
+    }
+
+    pub fn message_matches_search(&self, message: &Message) -> bool {
+        let Some(query) = self.search_query.as_deref() else {
+            return true;
+        };
+        if query.is_empty() {
+            return true;
+        }
+        let query = query.to_lowercase();
+        message.body.to_lowercase().contains(&query)
+            || message.from_agent.to_lowercase().contains(&query)
+            || message.to_agent.to_lowercase().contains(&query)
+    }
+
+    pub fn message_matches_filters(&self, message: &Message) -> bool {
+        self.message_matches_filter(message) && self.message_matches_search(message)
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Result<AppAction> {
@@ -526,10 +565,17 @@ impl App {
             }
             return Ok(AppAction::None);
         }
+        if self.input_mode == InputMode::Search {
+            return Ok(self.handle_search_key(key));
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('a') {
             return self.open_audit();
         }
         if key.code == KeyCode::Esc {
+            if self.search_query.is_some() {
+                self.clear_search();
+                return Ok(AppAction::None);
+            }
             if self.member_filter.is_some() {
                 self.member_filter = None;
                 self.status = StatusLine {
@@ -538,7 +584,7 @@ impl App {
                 };
                 return Ok(AppAction::None);
             }
-            return Ok(AppAction::Quit);
+            return Ok(AppAction::None);
         }
         match key.code {
             KeyCode::Char('q') => return Ok(AppAction::Quit),
@@ -557,6 +603,14 @@ impl App {
             KeyCode::Char('I') => self.toggle_member_info()?,
             KeyCode::Char('F') => self.toggle_member_filter(),
             KeyCode::Char('M') => return self.mark_member_action(),
+            KeyCode::Char('/') => self.begin_search(),
+            KeyCode::Char('n') => self.cycle_search_match(1),
+            KeyCode::Char('N') => self.cycle_search_match(-1),
+            KeyCode::Char('y') if self.focus == Focus::Room => {
+                if let Some(body) = self.selected_message_body() {
+                    return Ok(AppAction::Yank(body.to_owned()));
+                }
+            }
             KeyCode::Char('?') => self.screen = Screen::Help,
             _ => {}
         }
@@ -565,8 +619,14 @@ impl App {
 
     fn handle_composer_key(&mut self, key: KeyEvent) -> Result<AppAction> {
         if key.code == KeyCode::Esc {
+            let team = self.selected_team_name().map(str::to_owned);
+            self.draft = self.composer.take();
+            self.draft_team = self.draft.as_ref().and(team);
             self.screen = Screen::Main;
-            self.composer = None;
+            self.status = StatusLine {
+                text: "draft saved".to_owned(),
+                is_error: false,
+            };
             return Ok(AppAction::None);
         }
 
@@ -612,6 +672,16 @@ impl App {
                 KeyCode::Char('a') => composer.cursor = 0,
                 KeyCode::Char('e') => composer.cursor = composer.body.chars().count(),
                 KeyCode::Char('w') => composer.delete_previous_word(),
+                KeyCode::Char('k') => {
+                    composer.body.clear();
+                    composer.cursor = 0;
+                    self.draft = None;
+                    self.draft_team = None;
+                    self.status = StatusLine {
+                        text: "draft cleared".to_owned(),
+                        is_error: false,
+                    };
+                }
                 _ => {}
             }
             return Ok(AppAction::None);
@@ -812,9 +882,7 @@ impl App {
     }
 
     /// Walks `self.messages` from `from` in `step` direction (+1/-1) to the
-    /// next index that passes the active MEMBER filter. With no filter set
-    /// this degenerates to a plain bounds-checked step, so j/k behavior is
-    /// unchanged when `F` hasn't been pressed.
+    /// next index that passes the active MEMBER and search filters.
     fn next_matching_message(&self, from: usize, step: isize) -> Option<usize> {
         let len = self.messages.len();
         if len == 0 {
@@ -827,7 +895,7 @@ impl App {
                 return None;
             }
             let candidate = index as usize;
-            if self.message_matches_filter(&self.messages[candidate]) {
+            if self.message_matches_filters(&self.messages[candidate]) {
                 return Some(candidate);
             }
         }
@@ -837,7 +905,15 @@ impl App {
         match self.focus {
             Focus::Teams => self.selected_team = 0,
             Focus::Members => self.selected_member = 0,
-            Focus::Room => self.selected_message = 0,
+            Focus::Room => {
+                if let Some(first) = self
+                    .messages
+                    .iter()
+                    .position(|message| self.message_matches_filters(message))
+                {
+                    self.selected_message = first;
+                }
+            }
         }
     }
 
@@ -845,7 +921,15 @@ impl App {
         match self.focus {
             Focus::Teams => self.selected_team = self.teams.len().saturating_sub(1),
             Focus::Members => self.selected_member = self.members.len().saturating_sub(1),
-            Focus::Room => self.selected_message = self.messages.len().saturating_sub(1),
+            Focus::Room => {
+                if let Some(last) = self
+                    .messages
+                    .iter()
+                    .rposition(|message| self.message_matches_filters(message))
+                {
+                    self.selected_message = last;
+                }
+            }
         }
     }
 
@@ -882,6 +966,9 @@ impl App {
         let Some(team) = self.selected_team_name().map(str::to_owned) else {
             return Ok(());
         };
+        if self.restore_draft(&team) {
+            return Ok(());
+        }
         let Some(member) = self.members.get(self.selected_member) else {
             return Ok(());
         };
@@ -1000,6 +1087,9 @@ impl App {
         let Some(team) = self.selected_team_name().map(str::to_owned) else {
             return Ok(());
         };
+        if self.restore_draft(&team) {
+            return Ok(());
+        }
         let roster = Database::load_roster(&self.paths.teams_dir, &team)?;
         if roster.is_empty() {
             self.status = StatusLine {
@@ -1022,6 +1112,24 @@ impl App {
         });
         self.screen = Screen::Composer;
         Ok(())
+    }
+
+    fn restore_draft(&mut self, team: &str) -> bool {
+        if self.draft_team.as_deref() != Some(team) {
+            return false;
+        }
+        let Some(draft) = self.draft.take() else {
+            self.draft_team = None;
+            return false;
+        };
+        self.draft_team = None;
+        self.composer = Some(draft);
+        self.screen = Screen::Composer;
+        self.status = StatusLine {
+            text: "draft restored (Ctrl-K to clear)".to_owned(),
+            is_error: false,
+        };
+        true
     }
 
     fn mark_selected_action(&mut self) -> Result<AppAction> {
@@ -1117,6 +1225,132 @@ impl App {
         self.expanded_messages.clear();
         Ok(())
     }
+
+    fn begin_search(&mut self) {
+        self.input_mode = InputMode::Search;
+        self.search_query.get_or_insert_with(String::new);
+        self.update_search_status();
+    }
+
+    fn handle_search_key(&mut self, key: KeyEvent) -> AppAction {
+        match key.code {
+            KeyCode::Esc => {
+                self.clear_search();
+                return AppAction::None;
+            }
+            KeyCode::Enter => {
+                self.input_mode = InputMode::Normal;
+                if self.search_query.as_deref().is_none_or(str::is_empty) {
+                    self.clear_search();
+                    return AppAction::None;
+                }
+                if let Some(first) = self
+                    .messages
+                    .iter()
+                    .position(|message| self.message_matches_filters(message))
+                {
+                    self.selected_message = first;
+                    self.update_match_status();
+                } else {
+                    self.update_search_status();
+                }
+                return AppAction::None;
+            }
+            KeyCode::Backspace => {
+                if let Some(query) = self.search_query.as_mut() {
+                    query.pop();
+                }
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.search_query
+                    .get_or_insert_with(String::new)
+                    .push(character);
+            }
+            _ => return AppAction::None,
+        }
+        self.update_search_status();
+        AppAction::None
+    }
+
+    fn clear_search(&mut self) {
+        self.input_mode = InputMode::Normal;
+        self.search_query = None;
+        self.status = StatusLine {
+            text: "search cleared".to_owned(),
+            is_error: false,
+        };
+    }
+
+    fn update_search_status(&mut self) {
+        let query = self.search_query.as_deref().unwrap_or_default();
+        let has_match = query.is_empty()
+            || self
+                .messages
+                .iter()
+                .any(|message| self.message_matches_filters(message));
+        self.status = StatusLine {
+            text: if has_match {
+                format!("search: {query}_")
+            } else {
+                format!("no match: {query}")
+            },
+            is_error: !has_match,
+        };
+    }
+
+    fn cycle_search_match(&mut self, step: isize) {
+        let Some(query) = self.search_query.as_deref() else {
+            return;
+        };
+        if query.is_empty() {
+            return;
+        }
+        let matches: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| self.message_matches_filters(message).then_some(index))
+            .collect();
+        if matches.is_empty() {
+            self.update_search_status();
+            return;
+        }
+        let next_position = match matches
+            .iter()
+            .position(|&index| index == self.selected_message)
+        {
+            Some(position) if step > 0 => (position + 1) % matches.len(),
+            Some(position) => position.checked_sub(1).unwrap_or(matches.len() - 1),
+            None if step > 0 => 0,
+            None => matches.len() - 1,
+        };
+        self.selected_message = matches[next_position];
+        self.update_match_status();
+    }
+
+    fn update_match_status(&mut self) {
+        let Some(query) = self.search_query.as_deref() else {
+            return;
+        };
+        let matches: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| self.message_matches_filters(message).then_some(index))
+            .collect();
+        let position = matches
+            .iter()
+            .position(|&index| index == self.selected_message)
+            .unwrap_or_default();
+        self.status = StatusLine {
+            text: format!("match {}/{}: {query}", position + 1, matches.len()),
+            is_error: false,
+        };
+    }
 }
 
 fn next_index(current: usize, length: usize) -> usize {
@@ -1149,7 +1383,7 @@ mod tests {
     use rusqlite::Connection;
     use tempfile::TempDir;
 
-    use super::{App, AppAction, BodySizeLevel, ComposerState, Focus, Screen};
+    use super::{App, AppAction, BodySizeLevel, ComposerState, Focus, InputMode, Screen};
     use crate::config::Paths;
 
     fn fixture_app_with_messages(rows: &[(&str, &str, &str)]) -> (TempDir, App) {
@@ -1336,5 +1570,121 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE))
             .expect("collapse via X");
         assert!(!app.expanded_messages.contains(&message_id));
+    }
+
+    #[test]
+    fn incremental_search_is_case_insensitive_and_n_cycles_across_fields() {
+        let (_temp, mut app) = fixture_app_with_messages(&[
+            ("claude-main", "codex-worker", "ordinary"),
+            ("REViewer", "codex-worker", "from hit"),
+            ("cursor-1", "review-bot", "to hit"),
+            ("cursor-1", "codex-worker", "body has RevISION"),
+        ]);
+        app.focus = Focus::Room;
+        for key in [
+            KeyCode::Char('/'),
+            KeyCode::Char('r'),
+            KeyCode::Char('e'),
+            KeyCode::Char('v'),
+            KeyCode::Enter,
+        ] {
+            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE))
+                .expect("search input");
+        }
+
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.search_query.as_deref(), Some("rev"));
+        assert_eq!(app.selected_message, 1, "Enter jumps to the first hit");
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
+            .expect("next match");
+        assert_eq!(app.selected_message, 2, "n advances to the to-agent hit");
+        app.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE))
+            .expect("previous match");
+        assert_eq!(app.selected_message, 1, "N returns to the previous hit");
+
+        app.member_filter = Some("codex-worker".to_owned());
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
+            .expect("next match with member filter");
+        assert_eq!(
+            app.selected_message, 3,
+            "search and member filters must compose with AND"
+        );
+    }
+
+    #[test]
+    fn escape_clears_search_and_restores_unfiltered_navigation() {
+        let (_temp, mut app) = fixture_app_with_messages(&[
+            ("claude-main", "codex-worker", "first"),
+            ("cursor-1", "codex-worker", "ordinary"),
+            ("claude-main", "codex-worker", "needle"),
+        ]);
+        app.focus = Focus::Room;
+        for key in [
+            KeyCode::Char('/'),
+            KeyCode::Char('n'),
+            KeyCode::Char('e'),
+            KeyCode::Char('e'),
+            KeyCode::Enter,
+        ] {
+            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE))
+                .expect("search input");
+        }
+        assert_eq!(app.selected_message, 2);
+
+        let action = app
+            .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .expect("clear search");
+        assert!(matches!(action, AppAction::None));
+        assert!(app.search_query.is_none());
+        assert_eq!(app.screen, Screen::Main);
+        app.selected_message = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
+            .expect("unfiltered move");
+        assert_eq!(app.selected_message, 1);
+    }
+
+    #[test]
+    fn main_escape_does_not_quit_and_composer_draft_is_restored() {
+        let (_temp, mut app) = fixture_app();
+        let action = app
+            .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .expect("guarded escape");
+        assert!(matches!(action, AppAction::None));
+        assert_eq!(app.screen, Screen::Main);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+            .expect("open composer");
+        for character in "draft body".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE))
+                .expect("type draft");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .expect("save draft");
+        assert_eq!(app.screen, Screen::Main);
+        assert!(app.composer.is_none());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+            .expect("restore draft");
+        assert_eq!(app.screen, Screen::Composer);
+        assert_eq!(app.composer.as_ref().expect("composer").body, "draft body");
+        assert_eq!(app.status.text, "draft restored (Ctrl-K to clear)");
+    }
+
+    #[test]
+    fn yank_source_is_full_body_even_when_message_is_folded() {
+        let long_body = format!("{}{}", "line\n".repeat(30), "tail".repeat(150));
+        let (_temp, mut app) =
+            fixture_app_with_messages(&[("claude-main", "codex-worker", &long_body)]);
+        app.focus = Focus::Room;
+        assert!(app.body_is_folded(app.selected_message().expect("seed message")));
+        assert_eq!(app.selected_message_body(), Some(long_body.as_str()));
+
+        let action = app
+            .handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .expect("yank action");
+        match action {
+            AppAction::Yank(body) => assert_eq!(body, long_body),
+            _ => panic!("Room y must request a full-body yank"),
+        }
     }
 }

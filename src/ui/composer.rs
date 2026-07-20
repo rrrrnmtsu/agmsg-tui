@@ -80,7 +80,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
                 format!("[{}/{}B]", composer.body_bytes(), BODY_WARN_BYTES),
                 Style::default().fg(size_color).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(format!("  {hint}  Esc: cancel")),
+            Span::raw(format!("  {hint}  Esc: save draft  Ctrl-K: clear")),
         ])),
         rows[4],
     );

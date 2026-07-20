@@ -1,5 +1,27 @@
 # Error log
 
+## 2026-07-20: Phase 6 PTY clipboard確認でpbcopyがexit 1
+
+- Command: release binaryをPTY起動し、Roomで`y`を入力。
+- Error: OSC 52シーケンス出力後、sandbox内の`pbcopy`がexit status 1。
+- Cause: 実行環境からmacOS pasteboard serviceへ接続できないため。OSC 52出力自体は成功。
+- Fix: fallbackをbest-effort化し、pbcopy失敗がOSC 52の成功結果を上書きしないよう修正。実pasteboard反映はdeviationとして報告する。
+
+## 2026-07-20: Phase 6 clipboard確認用tmux socketの作成拒否
+
+- Command: `tmux -L agmsg-phase6 new-session ...`
+- Error: `/private/tmp/tmux-503/agmsg-phase6` の作成が `Operation not permitted`。
+- Cause: tmuxの既定socketディレクトリがsandboxの書き込み対象外として扱われた。
+- Retry: `TMUX_TMPDIR`と明示`-S` socketの双方を許可済みパスへ指定したが、UNIX socket作成自体が同じ理由で拒否された。
+- Fix: release binaryを直接PTY起動して`pbcopy` fallbackをend-to-end確認し、tmux/mosh経路はdeviationとして報告する。
+
+## 2026-07-20: Phase 6 help snapshot のタイトル期待値不一致
+
+- Command: `cargo test`
+- Error: `help_snapshot_covers_phase_six_keys_and_draft_at_80_by_24` が旧タイトル文字列を期待して失敗。
+- Cause: helpタイトルをMain文脈が明確な表記へ変更した際、assertionの文字列更新が漏れた。
+- Fix: TestBackendの実表示 `Main Esc=clear only | q=quit` に期待値を合わせた。
+
 ## 2026-07-20: agmsg連絡文のshell quotingミス
 
 - Command: `send.sh` のmessage引数にbacktick付きgit例を含めた。

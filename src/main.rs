@@ -17,6 +17,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 
 use agmsg_tui::app::{App, AppAction, Screen};
+use agmsg_tui::clipboard;
 use agmsg_tui::config::{Cli, Paths};
 use agmsg_tui::exec::CommandResult;
 use agmsg_tui::exec::ScriptRunner;
@@ -195,6 +196,15 @@ async fn execute_action(
                 app.set_error(&error);
             }
         }
+        AppAction::Yank(body) => match clipboard::yank(&body) {
+            Ok(()) => {
+                app.status = agmsg_tui::app::StatusLine {
+                    text: format!("yanked {} chars", body.chars().count()),
+                    is_error: false,
+                }
+            }
+            Err(error) => app.set_error(&error),
+        },
     }
 }
 

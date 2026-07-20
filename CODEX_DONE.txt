@@ -1,8 +1,8 @@
-agmsg-tui Phase 2 complete in staging.
+agmsg-tui Phase 6 complete on master.
 
-- cargo test --offline: 22 passed
-- cargo clippy --offline -- -D warnings: passed
-- cargo build --release --offline: warning zero
-- 80x24 startup probe: passed
-- startup (30 runs): min 3.822ms, avg 4.161ms, p95 4.568ms, max 4.790ms
-- source repository sync is delegated because it is outside the writable sandbox
+- cargo test: 53 passed (6 new)
+- cargo clippy --all-targets -- -D warnings: passed
+- cargo build --release: warning zero
+- 80x24 main/help snapshots: passed
+- startup probe (10 runs): avg 6.246ms
+- OSC 52 PTY output: passed; tmux/mosh and pbcopy blocked by sandbox

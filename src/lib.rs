@@ -1,5 +1,6 @@
 pub mod app;
 pub mod audit;
+pub mod clipboard;
 pub mod color;
 pub mod config;
 pub mod db;
