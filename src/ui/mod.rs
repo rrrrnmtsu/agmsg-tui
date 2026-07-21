@@ -426,7 +426,7 @@ mod tests {
             "Rename identity",
             "Rename team",
             "Reset identity",
-            "Leave team",
+            "Leave (any focus)",
         ] {
             assert!(
                 snapshot.contains(needle),

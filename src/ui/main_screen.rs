@@ -409,7 +409,7 @@ const HELP_RIGHT: &[HelpSection] = &[
             ("R", "Rename identity"),
             ("T", "Rename team"),
             ("X / Del", "Reset identity"),
-            ("L", "Leave team"),
+            ("L", "Leave (any focus)"),
         ],
     },
     HelpSection {

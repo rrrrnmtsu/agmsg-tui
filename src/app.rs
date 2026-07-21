@@ -1157,7 +1157,10 @@ impl App {
                 }
             }
             KeyCode::Char('L') if self.agent_focus == AgentFocus::Teams => {
-                self.open_leave_modal();
+                self.open_leave_modal_from_team_focus();
+            }
+            KeyCode::Char('L') if self.agent_focus == AgentFocus::Identities => {
+                self.open_leave_modal_from_identity_focus();
             }
             KeyCode::Char('?') => {
                 self.help_return_screen = Screen::Agents;
@@ -1212,27 +1215,55 @@ impl App {
         }
     }
 
-    fn open_leave_modal(&mut self) {
+    /// `L` from Teams focus. `leave.sh` only needs `<team> <agent>`, so
+    /// `AGMSG_IDENTITY` is a convenience default, not a requirement: when set
+    /// and registered in the selected team it's used as before, otherwise we
+    /// fall back to the team's first identity so the modal always opens.
+    fn open_leave_modal_from_team_focus(&mut self) {
+        let Some(team) = self.selected_agent_team() else {
+            return;
+        };
+        let team_name = team.name.clone();
+        if let Some(identity) = self.current_identity.clone() {
+            let registered = team.identities.iter().any(|row| row.name == identity);
+            if !registered {
+                self.status = StatusLine {
+                    text: format!("{identity} is not registered in {team_name}"),
+                    is_error: true,
+                };
+                return;
+            }
+            self.open_leave_modal(team_name, identity);
+            return;
+        }
+        let Some(agent) = team.identities.first().map(|row| row.name.clone()) else {
+            self.status = StatusLine {
+                text: format!("{team_name} has no identities to leave"),
+                is_error: true,
+            };
+            return;
+        };
+        self.open_leave_modal(team_name, agent);
+    }
+
+    /// `L` from Identities focus: leave whichever identity row is under the
+    /// cursor. This is the common case (no `AGMSG_IDENTITY` juggling needed)
+    /// and previously did nothing at all.
+    fn open_leave_modal_from_identity_focus(&mut self) {
         let Some(team) = self.selected_agent_team().map(|team| team.name.clone()) else {
             return;
         };
-        let Some(agent) = self.current_identity.clone() else {
+        let Some(agent) = self.selected_agent_identity().map(|row| row.name.clone()) else {
             self.status = StatusLine {
-                text: "leave requires AGMSG_IDENTITY for the current session".to_owned(),
+                text: "select an identity row to leave, or focus a team".to_owned(),
                 is_error: true,
             };
             return;
         };
-        let registered = self
-            .selected_agent_team()
-            .is_some_and(|selected| selected.identities.iter().any(|row| row.name == agent));
-        if !registered {
-            self.status = StatusLine {
-                text: format!("{agent} is not registered in {team}"),
-                is_error: true,
-            };
-            return;
-        }
+        self.open_leave_modal(team, agent);
+    }
+
+    fn open_leave_modal(&mut self, team: String, agent: String) {
         self.agent_modal = Some(AgentModal::Leave {
             team,
             agent,
@@ -3111,24 +3142,24 @@ mod tests {
         ));
     }
 
+    /// `L` on an identity row used to be silently swallowed (the handler
+    /// only matched `AgentFocus::Teams`); it now opens the leave modal
+    /// pre-filled with whichever identity is under the cursor.
     #[test]
-    fn leave_is_team_focus_only_and_requires_exact_yes() {
+    fn identity_focus_leave_opens_modal_with_selected_agent() {
         let (_temp, mut app) = fixture_app();
-        app.current_identity = Some("claude-main".to_owned());
         app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
             .expect("open agents");
-        let ignored = app
-            .handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE))
-            .expect("identity focus leave");
-        assert!(matches!(ignored, AppAction::None));
-        assert!(app.agent_modal.is_none());
-
-        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE))
-            .expect("team focus");
-        assert_eq!(app.agent_focus, AgentFocus::Teams);
+        assert_eq!(app.agent_focus, AgentFocus::Identities);
+        // fixture_app registers claude-main / codex-worker; identities are
+        // sorted alphabetically, so index 0 is claude-main.
         app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE))
-            .expect("open leave");
-        assert!(matches!(app.agent_modal, Some(AgentModal::Leave { .. })));
+            .expect("identity focus leave");
+        assert!(matches!(
+            &app.agent_modal,
+            Some(AgentModal::Leave { team, agent, .. })
+                if team == "ops" && agent == "claude-main"
+        ));
         for character in "YES".chars() {
             app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE))
                 .expect("type YES");
@@ -3140,6 +3171,95 @@ mod tests {
             action,
             AppAction::ManageAgent(AgentOperation::Leave { .. })
         ));
+    }
+
+    /// Teams focus with no `AGMSG_IDENTITY` set previously rejected the leave
+    /// outright ("leave requires AGMSG_IDENTITY"). It now defaults to the
+    /// team's first identity, since `leave.sh` never needed the env var.
+    #[test]
+    fn team_focus_leave_defaults_to_first_identity_when_env_unset() {
+        let (_temp, mut app) = fixture_app();
+        assert!(app.current_identity.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE))
+            .expect("team focus");
+        app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE))
+            .expect("open leave");
+        assert!(matches!(
+            &app.agent_modal,
+            Some(AgentModal::Leave { team, agent, .. })
+                if team == "ops" && agent == "claude-main"
+        ));
+    }
+
+    /// When `AGMSG_IDENTITY` is set and registered in the selected team, it
+    /// still wins over the first-identity default (matches session intent).
+    #[test]
+    fn team_focus_leave_uses_env_identity_when_set() {
+        let (_temp, mut app) = fixture_app();
+        app.current_identity = Some("codex-worker".to_owned());
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE))
+            .expect("team focus");
+        assert_eq!(app.agent_focus, AgentFocus::Teams);
+        app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE))
+            .expect("open leave");
+        assert!(matches!(
+            &app.agent_modal,
+            Some(AgentModal::Leave { team, agent, .. })
+                if team == "ops" && agent == "codex-worker"
+        ));
+    }
+
+    /// A team with zero registered identities has nothing to default to;
+    /// the leave attempt must surface an error status instead of panicking
+    /// or opening an empty modal.
+    #[test]
+    fn team_focus_leave_errors_when_team_has_no_identities() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = temp.path().join("messages.db");
+        Connection::open(&db)
+            .expect("db")
+            .execute_batch(
+                "CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    team TEXT NOT NULL,
+                    from_agent TEXT NOT NULL,
+                    to_agent TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    read_at TEXT
+                );",
+            )
+            .expect("schema");
+        let teams_dir = temp.path().join("teams");
+        fs::create_dir_all(teams_dir.join("empty-team")).expect("team dir");
+        fs::write(
+            teams_dir.join("empty-team/config.json"),
+            r#"{"agents":{}}"#,
+        )
+        .expect("config");
+        let mut app = App::load(Paths {
+            db,
+            teams_dir,
+            scripts_dir: temp.path().join("scripts"),
+            audit_script: temp.path().join("agmsg-audit"),
+            report_dir: temp.path().join("reports"),
+            state_file: temp.path().join("state.json"),
+        })
+        .expect("app");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE))
+            .expect("team focus");
+        app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE))
+            .expect("open leave on empty team");
+        assert!(app.agent_modal.is_none());
+        assert!(app.status.is_error);
+        assert_eq!(app.status.text, "empty-team has no identities to leave");
     }
 
     #[test]
