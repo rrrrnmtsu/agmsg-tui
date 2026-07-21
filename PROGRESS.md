@@ -1,5 +1,10 @@
 # Progress
 
+- 2026-07-21: Phase 13 S13-1〜S13-5を全実装。Audit HISTORY時系列、pair matrix 7d/30d/90d、chatter trend、body histogram/percentile、HEALTH silent identity警告を追加。
+- 2026-07-21: 167/167 tests（155→167、新規12）、all-target clippy `-D warnings`、release build warning zero。
+- 2026-07-21: release startup probeはwarmup 1回後5回平均7.619ms（7.369〜7.882ms）。
+- 2026-07-21: 実DB read-only確認は5 teams / 777 messages、audit JSONL 11 samples。PTYでHISTORY/HEALTH表示を確認し、DB・JSONLのmtime/size/SHA-256は前後一致。実script操作は未実行。
+
 - 2026-07-21: Phase 12 S12-1〜S12-7を全実装。cross-team filter、bulk read/export/reset/rename、despawn、actas lock表示、preview/YES/逐次進捗/失敗分岐/cancel channelを追加。
 - 2026-07-21: 155/155 tests（138→155、新規17）、all-target clippy `-D warnings`、release build warning zero。
 - 2026-07-21: release startup probeはwarmup 1回後10回平均13.686ms（min 9.241ms / max 18.643ms）。

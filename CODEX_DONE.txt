@@ -1,10 +1,10 @@
-agmsg-tui Phase 12 complete on master.
+agmsg-tui Phase 13 complete on master.
 
-- S12-1 through S12-7: implemented
-- cargo test: 155 passed (17 new)
+- S13-1 through S13-5: implemented
+- cargo test: 167 passed (12 new)
 - cargo clippy --all-targets -- -D warnings: passed
 - cargo build --release: warning zero
-- real DB: 774 messages loaded, 608 matched (7d), 4 preview targets
-- READ_ONLY: DB mtime/size/SHA-256 unchanged
-- startup probe: warmup 1 + 10-run average 13.686ms
+- real data: 5 teams / 777 messages / audit history 11 samples
+- READ_ONLY: DB and audit JSONL mtime/size/SHA-256 unchanged
+- startup probe: warmup 1 + 5-run average 7.619ms
 - push: not performed

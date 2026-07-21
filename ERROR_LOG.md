@@ -1,5 +1,46 @@
 # Error log
 
+## 2026-07-21: Phase 13 実bridge PIDの直接ps拒否
+
+- Command: `ps -p 77806 -o pid=,stat=,command=`。
+- Error: sandboxが`ps`を`operation not permitted`で拒否。
+- Impact: 実run markerのread-only確認とunit testは完了済み。HEALTHの生死判定は既存`ScriptRunner::process_status`経路を変更していない。
+
+## 2026-07-21: Phase 13 UI testのDuration import衝突
+
+- Command: `cargo test --offline --locked ui::tests`。
+- Error: `std::time::Duration`と`chrono::Duration`の同名importによりE0252/E0599。
+- Cause: 既存test moduleのtimeout用Durationを見落とした。
+- Fix: chrono側を`ChronoDuration` aliasでimportし、fixture日付生成だけに使用。
+
+## 2026-07-21: Phase 13 dashboard trend snapshotの未来時刻
+
+- Command: `cargo test --offline --locked ui::tests::audit_renders_at_80_by_24`。
+- Error: dashboard statusのchatter trend assertionが失敗。
+- Cause: fixture最終sampleの09:00Zが実行時刻より未来で、current-time基準の正しい7日filterにより除外された。
+- Fix: fixture時刻をtest実行時点から2日前・1日前・現在として生成し、3 samplesを常にwindow内へ収めた。
+
+## 2026-07-21: Phase 13 help snapshot viewport不一致
+
+- Command: `cargo test --offline --locked ui::tests`。
+- Error: Auditの新規`D/H` help説明が80x24の初期viewport外でassertion失敗（14/15 pass）。
+- Cause: COMPOSER section後のAUDIT entriesはscroll後に表示され、右columnの説明幅も18文字に制限される既存2-column help構成。初回修正はscrollだけで説明末尾のtruncateを見落とし再失敗。
+- Fix: 8行scroll後に、幅内へ収まる`Dashboard/history`と`Pair matrix 7d`をassertするよう拡張。
+
+## 2026-07-21: Phase 13 targeted test filter 引数ミス
+
+- Command: `cargo test` に2個のpositional test-name filterを指定。
+- Error: Cargoが2個目を `unexpected argument` として拒否し、testは未実行。
+- Cause: Cargoのpositional `TESTNAME` は1個だけという既存制約の見落とし。
+- Fix: `ui::tests` の単一filterで対象群を再実行。ファイル・DB・外部状態への影響なし。
+
+## 2026-07-21: Phase 13 実データTUI終了時のstate保存sandbox拒否
+
+- Command: release binaryを実DB・実audit JSONLで起動し、Audit HISTORY / HEALTHを80x24 PTY確認後に終了。
+- Error: `~/.config/agmsg-tui/state.json.tmp` への保存が `Operation not permitted`。
+- Cause: repository外のstate pathが今回のworkspace write許可外。HISTORY 11 samplesとHEALTH実run/の描画確認自体は完了。
+- Impact: `messages.db`・audit JSONL・repositoryへの意図しない変更なし。以後はstate保存を行わない`--startup-probe` / `--diagnose`で確認する。
+
 ## 2026-07-21: Phase 11 検証時のsandbox / tooling制約
 
 - `cargo fmt -- --check` は今回未変更の既存ファイルにもrustfmt差分を多数検出したため、既存130 testsのコードを機械変更せず、新規`health.rs` 2ファイルだけをrustfmtした。
