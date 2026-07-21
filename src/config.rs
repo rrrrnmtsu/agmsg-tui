@@ -2,7 +2,9 @@ use std::env;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+
+use crate::palette::PaletteMode;
 
 #[derive(Debug, Parser)]
 #[command(name = "agmsg-tui", version, about = "agmsg terminal user interface")]
@@ -34,6 +36,43 @@ pub struct Cli {
     /// 80x24 のメモリ内端末へ初回描画して終了する
     #[arg(long, hide = true)]
     pub startup_probe: bool,
+
+    /// 全UIから色を除去する (NO_COLOR env でも同じ効果、このflagが優先)
+    #[arg(long)]
+    pub no_color: bool,
+
+    /// color palette (safe = 色覚多様性対応 Okabe-Ito palette)
+    #[arg(long, value_enum)]
+    pub palette: Option<PaletteArg>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum PaletteArg {
+    Default,
+    Safe,
+}
+
+impl From<PaletteArg> for PaletteMode {
+    fn from(value: PaletteArg) -> Self {
+        match value {
+            PaletteArg::Default => PaletteMode::Default,
+            PaletteArg::Safe => PaletteMode::Safe,
+        }
+    }
+}
+
+/// Resolves the effective NO_COLOR / palette-mode settings from CLI flags
+/// (highest priority) and their env var fallbacks — `--no-color`/`--palette`
+/// over `NO_COLOR`/`AGMSG_TUI_PALETTE`, per S10-1/S10-2.
+pub fn resolve_palette(cli: &Cli) -> (bool, PaletteMode) {
+    let no_color = cli.no_color || env::var_os("NO_COLOR").is_some();
+    let mode = cli.palette.map(PaletteMode::from).unwrap_or_else(|| {
+        match env::var("AGMSG_TUI_PALETTE").ok().as_deref() {
+            Some("safe") => PaletteMode::Safe,
+            _ => PaletteMode::Default,
+        }
+    });
+    (no_color, mode)
 }
 
 #[derive(Clone, Debug)]

@@ -69,7 +69,7 @@ fn left_click_on_room_pane_switches_focus_from_teams() {
     let (_temp, mut app) = fixture_app();
     assert_eq!(app.focus, Focus::Teams);
     let area = Rect::new(0, 0, 100, 30);
-    let layout = compute_layout(area, app.sidebar_pct);
+    let layout = compute_layout(area, app.sidebar_pct, app.focus);
     // A point comfortably inside the room pane (well clear of the sidebar
     // boundary, so this can't accidentally land on the resize handle).
     let click_column = layout.room.x + layout.room.width / 2;
@@ -84,7 +84,7 @@ fn left_click_on_room_pane_switches_focus_from_teams() {
 fn left_click_on_members_pane_switches_focus() {
     let (_temp, mut app) = fixture_app();
     let area = Rect::new(0, 0, 100, 30);
-    let layout = compute_layout(area, app.sidebar_pct);
+    let layout = compute_layout(area, app.sidebar_pct, app.focus);
     let click_column = layout.members.x + 1;
     let click_row = layout.members.y + 1;
 
@@ -97,7 +97,7 @@ fn left_click_on_members_pane_switches_focus() {
 fn dragging_the_resize_handle_updates_sidebar_pct_within_bounds() {
     let (_temp, mut app) = fixture_app();
     let area = Rect::new(0, 0, 100, 30);
-    let layout = compute_layout(area, app.sidebar_pct);
+    let layout = compute_layout(area, app.sidebar_pct, app.focus);
     let handle_column = layout.sidebar.x + layout.sidebar.width - 1;
     let handle_row = layout.sidebar.y + 1;
 

@@ -13,13 +13,20 @@ use syntect::highlighting::{Style as SynStyle, Theme, ThemeSet};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
-const THEME_NAME: &str = "base16-ocean.dark";
+const DEFAULT_THEME_NAME: &str = "base16-ocean.dark";
+/// syntect theme lookups happen against `AGMSG_TUI_THEME` when set (S10-4),
+/// falling back to [`DEFAULT_THEME_NAME`] — the app is written dark-bg-first
+/// (README calls this out explicitly), so a light theme still won't fix
+/// unrelated dark-bg-assuming colors elsewhere in the UI, but at least the
+/// syntax highlighting itself becomes theme-switchable.
+const THEME_ENV_VAR: &str = "AGMSG_TUI_THEME";
 
 // Phase 5 visual-strengthening palette. Kept as named consts (not theme
 // lookups) because syntect themes describe token colors, not chrome like
 // gutters/badges — there's no "gutter background" concept to borrow from
-// `theme()` here.
-const CODE_BG: Color = Color::Rgb(30, 30, 46);
+// `theme()` here. `pub(crate)` so `palette.rs`'s NO_COLOR buffer pass can
+// recognize "this cell is fenced-code chrome" and skip stripping it.
+pub(crate) const CODE_BG: Color = Color::Rgb(30, 30, 46);
 const CODE_BAR_COLOR: Color = Color::Cyan;
 const LABEL_BG: Color = Color::Rgb(180, 180, 50);
 const LABEL_FG: Color = Color::Black;
@@ -31,14 +38,30 @@ fn syntax_set() -> &'static SyntaxSet {
     SET.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
+fn theme_set() -> &'static ThemeSet {
+    static SET: OnceLock<ThemeSet> = OnceLock::new();
+    SET.get_or_init(ThemeSet::load_defaults)
+}
+
+fn requested_theme_name() -> Option<String> {
+    std::env::var(THEME_ENV_VAR).ok().filter(|value| !value.trim().is_empty())
+}
+
+/// `Some(name)` iff `AGMSG_TUI_THEME` names a theme syntect doesn't ship —
+/// used by `App::load` to surface a one-line startup warning instead of
+/// silently rendering with the default theme.
+pub fn requested_theme_missing() -> Option<String> {
+    let requested = requested_theme_name()?;
+    (!theme_set().themes.contains_key(&requested)).then_some(requested)
+}
+
 fn theme() -> &'static Theme {
     static THEME: OnceLock<Theme> = OnceLock::new();
     THEME.get_or_init(|| {
-        let themes = ThemeSet::load_defaults();
-        themes
-            .themes
-            .get(THEME_NAME)
-            .cloned()
+        let themes = theme_set();
+        requested_theme_name()
+            .and_then(|name| themes.themes.get(&name).cloned())
+            .or_else(|| themes.themes.get(DEFAULT_THEME_NAME).cloned())
             .unwrap_or_else(|| themes.themes.values().next().cloned().expect("theme"))
     })
 }
@@ -81,7 +104,14 @@ fn detect_language(first_line: &str) -> Option<&'static SyntaxReference> {
 
 /// Tokenizes code with syntect, returning per-line spans (no chrome yet —
 /// background/bar/numbers are layered on by `decorate_code_block`).
+/// Under `NO_COLOR` this skips syntect entirely and falls back to
+/// [`plain_code_lines`] — the fenced block's own bg/bar chrome is a spec
+/// exception (kept regardless), but per-token syntax colors are not, so
+/// there is no reason to pay the tokenizer cost only to discard its colors.
 fn tokenize_code_lines(syntax: &'static SyntaxReference, code: &str) -> Vec<Vec<Span<'static>>> {
+    if crate::palette::current().no_color {
+        return plain_code_lines(code);
+    }
     let mut highlighter = HighlightLines::new(syntax, theme());
     let set = syntax_set();
     let mut lines = Vec::new();
@@ -122,17 +152,21 @@ fn plain_code_lines(code: &str) -> Vec<Vec<Span<'static>>> {
 /// and dim right-aligned line numbers once the block is long enough that
 /// losing your place while scrolling is a real risk (>5 lines).
 fn decorate_code_block(token_lines: Vec<Vec<Span<'static>>>, label: &str) -> Vec<Line<'static>> {
+    let no_color = crate::palette::current().no_color;
     let show_numbers = token_lines.len() > LINE_NUMBER_THRESHOLD;
+    // The bar + CODE_BG are the "this is a code block" chrome the NO_COLOR
+    // spec explicitly keeps; unlike them, the `[lang]` badge's yellow-on-
+    // black is plain decoration, so it drops color under NO_COLOR (BOLD
+    // alone still sets it apart from the code text below).
     let bar = || Span::styled("▊", Style::default().fg(CODE_BAR_COLOR).bg(CODE_BG));
+    let label_style = if no_color {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().bg(LABEL_BG).fg(LABEL_FG).add_modifier(Modifier::BOLD)
+    };
 
     let mut out = Vec::with_capacity(token_lines.len() + 1);
-    out.push(
-        Line::from(Span::styled(
-            format!(" {label} "),
-            Style::default().bg(LABEL_BG).fg(LABEL_FG).add_modifier(Modifier::BOLD),
-        ))
-        .right_aligned(),
-    );
+    out.push(Line::from(Span::styled(format!(" {label} "), label_style)).right_aligned());
     for (idx, spans) in token_lines.into_iter().enumerate() {
         let mut line_spans = vec![bar()];
         if show_numbers {
@@ -331,7 +365,12 @@ fn byte_index(chars: &[char], char_index: usize) -> usize {
 /// Solid background (not just dim fg) so a short inline snippet reads as
 /// "code" at a glance the same way a fenced block does post-Phase-5.
 fn format_inline_code(text: &str) -> Span<'static> {
-    Span::styled(text.to_owned(), Style::default().bg(INLINE_CODE_BG).fg(Color::White))
+    let style = if crate::palette::current().no_color {
+        Style::default()
+    } else {
+        Style::default().bg(INLINE_CODE_BG).fg(Color::White)
+    };
+    Span::styled(text.to_owned(), style)
 }
 
 /// Manual `[title](url)` parser — text must *start* with `[`. Why not the

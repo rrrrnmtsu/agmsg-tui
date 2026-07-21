@@ -10,6 +10,7 @@ use ratatui::widgets::{
 use crate::app::App;
 use crate::audit::AXIS_ORDER;
 use crate::db::PairMatrix;
+use crate::palette::{axis_score_color, overall_score_color};
 
 use super::main_screen::centered_rect;
 
@@ -57,11 +58,7 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if let Some(report) = &app.audit_report {
-        let color = match report.score {
-            90.. => Color::Green,
-            70..=89 => Color::Yellow,
-            _ => Color::Red,
-        };
+        let color = overall_score_color(report.score, crate::palette::current().mode);
         frame.render_widget(
             Paragraph::new(large_score_lines(report.score, color, app.audit_loading))
                 .alignment(Alignment::Center),
@@ -114,11 +111,7 @@ fn render_axis_column(frame: &mut Frame<'_>, app: &App, area: Rect, names: &[&st
             .as_ref()
             .and_then(|report| report.axes.get(*name))
         {
-            let color = match axis.score {
-                9.. => Color::Green,
-                7..=8 => Color::Yellow,
-                _ => Color::Red,
-            };
+            let color = axis_score_color(axis.score, crate::palette::current().mode);
             frame.render_widget(
                 Gauge::default()
                     .ratio(f64::from(axis.score.min(10)) / 10.0)

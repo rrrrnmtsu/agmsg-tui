@@ -349,6 +349,19 @@ impl App {
         };
         app.reload_selected_team()?;
         app.state_dirty_since = None;
+        // S10-4: AGMSG_TUI_THEME naming a syntect theme that doesn't exist
+        // would otherwise fail silently (highlight.rs falls back to the
+        // default theme either way) — surface it once at startup instead of
+        // leaving the user to notice the code blocks look unexpectedly
+        // unchanged.
+        if let Some(requested) = crate::highlight::requested_theme_missing() {
+            app.status = StatusLine {
+                text: format!(
+                    "⚠ AGMSG_TUI_THEME={requested} not found in syntect themes, using default"
+                ),
+                is_error: false,
+            };
+        }
         Ok(app)
     }
 
@@ -461,7 +474,12 @@ impl App {
     }
 
     pub fn body_is_folded(&self, message: &Message) -> bool {
-        message.body.chars().count() > FOLD_CHAR_THRESHOLD
+        // Display columns, not char count (S10-5): a CJK-heavy body can pack
+        // twice the rendered width into the same char count as an ASCII one,
+        // so gating the fold on chars alone let long Japanese messages
+        // render fully unfolded well past where an equivalent ASCII message
+        // would already have folded.
+        crate::width::display_width(&message.body) > FOLD_CHAR_THRESHOLD
             && !self
                 .expanded_messages
                 .get(&message.team)
@@ -549,7 +567,7 @@ impl App {
             return;
         }
         let previous_sidebar_pct = self.sidebar_pct;
-        let layout = compute_layout(terminal_area, self.sidebar_pct);
+        let layout = compute_layout(terminal_area, self.sidebar_pct, self.focus);
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 match hit_test(&layout, event.column, event.row) {

@@ -24,6 +24,14 @@ cargo build --release
 ./target/release/agmsg-tui --diagnose
 ```
 
+## Accessibility / mobile (Phase 10)
+
+- **Dark bg 前提**: このTUIは dark background の端末を前提にデザインしています。light bg 端末では code block の背景色・inline code の背景色が読みにくくなります（`AGMSG_TUI_THEME` で syntect のtoken色は切替できますが、chrome側の色は dark-bg 前提のままです）。
+- **NO_COLOR**: `NO_COLOR` env var か `--no-color` flag（flagがenvより優先）で全UIから色を除去します。Modifier（BOLD/ITALIC/UNDERLINED/DIM/REVERSED）は残ります。fenced code blockの背景・左バーのみ構造的な目印として色を保持します。
+- **color-blind safe palette**: `--palette safe` か `AGMSG_TUI_PALETTE=safe` で Okabe–Ito パレット（色覚多様性対応）に切替します。agentのhash色、audit scoreの色、focus borderの色（cyan→yellow）が対象です。
+- **syntect theme**: `AGMSG_TUI_THEME=<name>` で code block のtheme（既定 `base16-ocean.dark`）を切替できます。存在しないtheme名を指定するとstatus lineに警告を出して既定themeへfallbackします。
+- **狭幅 1-pane mode**: 端末幅が60列未満になると自動で1-pane表示に切替わります（TEAMS/MEMBERS/ROOMのうち`Focus`が指しているpaneだけを全幅表示）。`Tab`/`Shift-Tab`は3-pane時と同じくTeams→Members→Room→Teamsを巡回するので、狭幅時も別のキー操作は不要です。status lineに`[<60cols: 1-pane mode]`が表示されます。
+
 ## Keys
 
 - `j` / `k`, `g` / `G`: 移動・filter後の先頭/末尾へjump

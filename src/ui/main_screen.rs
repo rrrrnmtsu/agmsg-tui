@@ -10,16 +10,24 @@ use crate::color::agent_color;
 use crate::highlight::highlight_body;
 use crate::timefmt::{format_timestamp, is_within};
 
-use super::{ScreenLayout, compute_layout};
+use super::{NARROW_WIDTH_THRESHOLD, ScreenLayout, compute_layout};
 
 /// MEMBER row is considered "active" for the ● indicator within this window.
 const MEMBER_ACTIVITY_WINDOW: ChronoDuration = ChronoDuration::hours(1);
 
 pub fn render(frame: &mut Frame<'_>, app: &App) {
-    let layout = compute_layout(frame.area(), app.sidebar_pct);
-    render_sidebar(frame, app, &layout);
+    let narrow = frame.area().width < NARROW_WIDTH_THRESHOLD;
+    let layout = compute_layout(frame.area(), app.sidebar_pct, app.focus);
+    // In narrow mode `compute_layout` already zeroed out the two panes that
+    // aren't `app.focus` (see `compute_narrow_layout`), so these three calls
+    // don't need a narrow/wide branch of their own — each just draws into
+    // whatever rect it was handed, empty or not.
+    render_teams(frame, app, layout.teams);
+    render_members(frame, app, layout.members);
     render_room(frame, app, layout.room);
-    render_resize_handle(frame, &layout);
+    if !narrow {
+        render_resize_handle(frame, &layout);
+    }
 
     // The burst banner outranks the regular status line for its 3s window —
     // it's the one alert that must stay visible even if a mark-read or send
@@ -35,11 +43,14 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         return;
     }
 
-    let status_text = if app.poll_offline && !app.status.text.starts_with("poll offline") {
+    let mut status_text = if app.poll_offline && !app.status.text.starts_with("poll offline") {
         format!("poll offline | {}", app.status.text)
     } else {
         app.status.text.clone()
     };
+    if narrow {
+        status_text.push_str(" [<60cols: 1-pane mode]");
+    }
     let status_style = if app.poll_offline || app.status.is_error {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
     } else if app.status.text.starts_with('⚠') {
@@ -66,13 +77,15 @@ fn render_resize_handle(frame: &mut Frame<'_>, layout: &ScreenLayout) {
     }
 }
 
-fn render_sidebar(frame: &mut Frame<'_>, app: &App, layout: &ScreenLayout) {
-    let area = layout.sidebar;
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
-        .split(area);
-
+/// Team list pane, drawn into `area` as-is — `area` is either the top half
+/// of the sidebar column (wide 3-pane mode) or the full terminal width when
+/// `Focus::Teams` is active in narrow 1-pane mode (S10-3); either way this
+/// function doesn't need to know which, since ratatui widgets no-op on a
+/// zero-size area (the other two panes in narrow mode).
+fn render_teams(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let team_items: Vec<ListItem<'_>> = app
         .teams
         .iter()
@@ -96,10 +109,17 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &App, layout: &ScreenLayout) {
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-        rows[0],
+        area,
         &mut team_state,
     );
+}
 
+/// Member list pane — same "draws into whatever `area` it's given" contract
+/// as [`render_teams`].
+fn render_members(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let now = Utc::now();
     let member_items: Vec<ListItem<'_>> = app
         .members
@@ -146,12 +166,15 @@ fn render_sidebar(frame: &mut Frame<'_>, app: &App, layout: &ScreenLayout) {
                     .fg(Color::Black)
                     .add_modifier(Modifier::BOLD),
             ),
-        rows[1],
+        area,
         &mut member_state,
     );
 }
 
 fn render_room(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let filter_note = app
         .member_filter
         .as_deref()
@@ -263,7 +286,7 @@ fn push_message_header(
         Span::styled(
             message.from_agent.clone(),
             Style::default()
-                .fg(agent_color(&message.from_agent))
+                .fg(agent_color(&message.from_agent, crate::palette::current().mode))
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(" → ", Style::default().fg(Color::DarkGray)),

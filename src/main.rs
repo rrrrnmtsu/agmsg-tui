@@ -41,6 +41,8 @@ enum AsyncCommandResult {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let (no_color, palette_mode) = agmsg_tui::config::resolve_palette(&cli);
+    agmsg_tui::palette::init(no_color, palette_mode);
     let paths = Paths::from_cli(&cli)?;
     let mut app = App::load(paths.clone())?;
 
