@@ -36,6 +36,15 @@ enum AsyncCommandResult {
         label: String,
         unread_count: usize,
     },
+    // M-1: agent-management scripts (spawn/join/rename/reset/leave) used to
+    // run with a direct `.await` inside `execute_action`, blocking the whole
+    // event loop — key input, poll, and rendering — for up to the 10s
+    // script timeout with no spinner. Carrying the result back through this
+    // channel like Send/MarkRead already do lets the loop keep ticking.
+    Agent {
+        operation: AgentOperation,
+        result: Result<CommandResult, String>,
+    },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -100,8 +109,9 @@ async fn run_tui(
         if needs_draw {
             terminal.draw(|frame| ui::render(frame, app))?;
             needs_draw = false;
-            if app.notify_settings.title {
-                let _ = notify_sink.set_title_if_changed(app.total_unread());
+            if app.notify_settings.title && notify_sink.set_title_if_changed(app.total_unread()).is_err() {
+                app.warn_notify_failure_once();
+                needs_draw = true;
             }
         }
 
@@ -140,6 +150,14 @@ async fn run_tui(
                     }
                     Err(error) => app.set_error(&anyhow::anyhow!(error)),
                 },
+                AsyncCommandResult::Agent { operation, result } => match result {
+                    Ok(result) => {
+                        if let Err(error) = app.complete_agent_operation(&operation, &result) {
+                            app.complete_agent_error(&error);
+                        }
+                    }
+                    Err(error) => app.complete_agent_error(&anyhow::anyhow!(error)),
+                },
             }
             needs_draw = true;
         }
@@ -176,13 +194,18 @@ async fn run_tui(
                     app.set_error(&error);
                 }
                 for note in app.drain_pending_notifications() {
-                    match note {
-                        PendingNotification::Bell => {
-                            let _ = emit_bell();
-                        }
+                    // L-4: both writes used to be dropped outright
+                    // (`let _ = ...`) — a broken terminal/tmux passthrough
+                    // meant bell/desktop notifications silently stopped
+                    // firing with no indication why.
+                    let failed = match note {
+                        PendingNotification::Bell => emit_bell().is_err(),
                         PendingNotification::Desktop { from, body } => {
-                            let _ = notify_sink.emit_osc9(&from, &body);
+                            notify_sink.emit_osc9(&from, &body).is_err()
                         }
+                    };
+                    if failed {
+                        app.warn_notify_failure_once();
                     }
                 }
                 needs_draw = true;
@@ -317,52 +340,64 @@ async fn execute_action(
             }
         }
         AppAction::Yank(body) => match clipboard::yank(&body) {
-            Ok(()) => {
+            Ok(true) => {
                 app.status = agmsg_tui::app::StatusLine {
                     text: format!("yanked {} chars", body.chars().count()),
                     is_error: false,
                 }
             }
+            // L-4: OSC 52 wrote fine but `pbcopy` failed — don't claim
+            // "yanked" when the clipboard bridge is actually broken.
+            Ok(false) => app.complete_yank_fallback(&body),
             Err(error) => app.set_error(&error),
         },
         AppAction::ManageAgent(operation) => {
-            let result = match &operation {
-                AgentOperation::Spawn {
-                    team,
-                    agent_type,
-                    name,
-                } => scripts.spawn(team, agent_type, name, &[]).await,
-                AgentOperation::Join {
-                    team,
-                    agent,
-                    agent_type,
-                    project,
-                } => scripts.join(team, agent, agent_type, project).await,
-                AgentOperation::JoinForce {
-                    team,
-                    agent,
-                    agent_type,
-                    project,
-                } => scripts.join_force(team, agent, agent_type, project).await,
-                AgentOperation::Rename {
-                    team, old, new, ..
-                } => scripts.rename(team, old, new).await,
-                AgentOperation::RenameTeam { old, new } => scripts.rename_team(old, new).await,
-                AgentOperation::Reset {
-                    project,
-                    agent_type,
-                    agent,
-                } => scripts.reset(project, agent_type, agent).await,
-                AgentOperation::Leave { team, agent } => scripts.leave(team, agent).await,
-            };
-            match result {
-                Ok(result) => {
-                    if let Err(error) = app.complete_agent_operation(&operation, &result) {
-                        app.complete_agent_error(&error);
-                    }
-                }
-                Err(error) => app.complete_agent_error(&error),
+            // M-1: was `.await`ed directly here, freezing the whole event
+            // loop for up to SCRIPT_TIMEOUT (10s) with no feedback. Moved
+            // onto the same tokio::spawn + in_flight/spinner rail as Send
+            // and MarkRead above — `start_operation` also gives it the same
+            // re-entrancy guard (a second confirm while one is running is
+            // dropped, not queued or double-fired).
+            if !app.start_operation(InFlightOperation::Agent) {
+                return;
             }
+            let scripts = scripts.clone();
+            let command_tx = command_tx.clone();
+            tokio::spawn(async move {
+                let result = match &operation {
+                    AgentOperation::Spawn {
+                        team,
+                        agent_type,
+                        name,
+                    } => scripts.spawn(team, agent_type, name, &[]).await,
+                    AgentOperation::Join {
+                        team,
+                        agent,
+                        agent_type,
+                        project,
+                    } => scripts.join(team, agent, agent_type, project).await,
+                    AgentOperation::JoinForce {
+                        team,
+                        agent,
+                        agent_type,
+                        project,
+                    } => scripts.join_force(team, agent, agent_type, project).await,
+                    AgentOperation::Rename {
+                        team, old, new, ..
+                    } => scripts.rename(team, old, new).await,
+                    AgentOperation::RenameTeam { old, new } => {
+                        scripts.rename_team(old, new).await
+                    }
+                    AgentOperation::Reset {
+                        project,
+                        agent_type,
+                        agent,
+                    } => scripts.reset(project, agent_type, agent).await,
+                    AgentOperation::Leave { team, agent } => scripts.leave(team, agent).await,
+                }
+                .map_err(|error| error.to_string());
+                let _ = command_tx.send(AsyncCommandResult::Agent { operation, result });
+            });
         }
     }
 }

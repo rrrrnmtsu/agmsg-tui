@@ -277,7 +277,9 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(
         Paragraph::new(vec![
             Line::styled(status_text, style),
-            Line::raw("Ctrl-A/Tab:main R:refresh h/l:team j/k:item D:reset-cmd M:read E:export"),
+            Line::raw(
+                "Ctrl-A/Tab:main R:refresh h/l:team j/k:item g:top D:reset-cmd M:read E/x:export",
+            ),
         ]),
         area,
     );

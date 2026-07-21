@@ -46,21 +46,25 @@ cargo build --release
 - `c`: composer
 - `r` / `R`: 選択messageのrecipient全体 / team全recipientを `inbox.sh` で既読化
 - `/`: body/from/to の全DB検索、`Enter`で先頭hit、`n` / `N`で次/前hit
-- `y`: 選択messageの全文をOSC 52（macOSでは`pbcopy`にもfallback）でclipboardへコピー
-- `X`: 選択messageのfold/unfold
+- `y`: 選択messageの全文をOSC 52（macOSでは`pbcopy`にもfallback、失敗時は`report-dir`にログしてstatusで通知）でclipboardへコピー
+- `x` / `X`: 選択messageのfold/unfold（`x`単体は500字以下だとno-op、statusで通知）
+- `f`: 選択team内の全foldable messageを一括fold/unfold
+- `s`: 選択messageと同じsenderの直近messageへジャンプ
 - MEMBER: `Enter`で宛先指定composer、`I`でinfo、`F`でfilter、`M`で既読化
 - `Ctrl-A` / `a`: audit dashboard を開く
 - `A`: Agents管理画面を開く（再度`A` / `Esc` / `q`でMainへ戻る）
 - Agents: `t` / `Tab`でteam・identity focus、`n`でagent作成/join、`R`でrename
 - Agents: team focusの`T`でteam rename、`L`で現identityのteam離脱
 - Agents: identity focusの`X` / `Del`でreset（`YES`完全一致確認、self-reset拒否）、`r`で再読込
+- Agents: identity focusの`Enter`でidentity info popup（`Esc`/`Enter`で閉じる）
+- Agents: spawn/join/rename/reset/leave はすべて非同期実行（confirm直後にUIへ制御が戻り、spinner表示）
 - `?`: help
 - `q`: 即時終了。Mainの`Esc`はsearch/filter/popupの解除専用
 - composer: `Tab`でfrom、`Shift-Tab`でtoを切替、`Ctrl-S`で非同期送信、`Esc`でteam別下書き保存、`Ctrl-K`で下書き消去
 - composer: 2048B超で黄、4096B超で赤の警告（4096B超は送信をblock）
-- audit: `R`でrefresh、`h`/`l`でteam matrix切替、`j`/`k`でaction選択
+- audit: `R`でrefresh、`h`/`l`でteam matrix切替、`j`/`k`でaction選択、`g`で選択先頭へジャンプ
 - audit: `D`でzombie reset command表示、`M`でstale unreadを`inbox.sh`経由で既読化
-- audit: `Enter`で詳細、`E`で`~/tmp/agmsg-report-<YYYYMMDD-HHMM>.md`へexport、`Ctrl-A`/`Tab`でmainへ戻る
+- audit: `Enter`で詳細、`E`/`x`で`~/tmp/agmsg-report-<YYYYMMDD-HHMM>.md`へexport、`Ctrl-A`/`Tab`でmainへ戻る
 - audit: 表示中は60秒ごとに非同期auto-refresh（手動refreshとの重複実行を抑止）
 
 send/read/audit/agent管理の全scriptは10秒でtimeoutします。send/read実行中もpoll・描画・navigationは継続し、同じ操作の連打は抑止します。poll失敗時は1/2/4秒から最大30秒まで指数backoffし、回復をstatusへ表示します。

@@ -62,13 +62,37 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     );
     frame.render_widget(
         Paragraph::new(
-            "n:new t/Tab:focus R:rename T:team X/Del:reset L:leave r:reload ?:help A/q:back",
+            "n:new t/Tab:focus R:rename T:team X/Del:reset L:leave Enter:info(identity) r:reload ?:help A/q:back",
         )
         .style(Style::default().fg(Color::DarkGray)),
         rows[2],
     );
 
     render_modal(frame, app);
+    render_identity_info(frame, app);
+}
+
+/// L-3: `Enter` on an Identities-focus row. Same popup shape as
+/// `main_screen::render_member_info` — this screen just never had an
+/// equivalent before.
+fn render_identity_info(frame: &mut Frame<'_>, app: &App) {
+    let Some(info) = app.agent_identity_info.as_deref() else {
+        return;
+    };
+    let area = centered_rect(56, 46, frame.area());
+    frame.render_widget(Clear, area);
+    let lines: Vec<Line<'_>> = info.split('\n').map(Line::from).collect();
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .title(" identity info (Esc/Enter to close) ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan)),
+            )
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn render_teams(frame: &mut Frame<'_>, app: &App, area: Rect) {

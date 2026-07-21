@@ -184,6 +184,7 @@ pub enum AppAction {
 pub enum InFlightOperation {
     Send,
     MarkRead,
+    Agent,
 }
 
 impl InFlightOperation {
@@ -191,6 +192,7 @@ impl InFlightOperation {
         match self {
             Self::Send => "sending",
             Self::MarkRead => "marking read",
+            Self::Agent => "running agent op",
         }
     }
 }
@@ -249,6 +251,10 @@ pub struct App {
     pub search_query: Option<String>,
     /// Rendered text for the MEMBER info popup (`I` key); `None` = closed.
     pub member_info: Option<String>,
+    /// Rendered text for the Agents-screen identity info popup (`Enter` on
+    /// an Identities-focus row); `None` = closed. Same shape as
+    /// `member_info`, scoped to the Agents screen instead of Main.
+    pub agent_identity_info: Option<String>,
     /// A押下時だけ読み込むagent registry。起動パスには載せない。
     pub agent_teams: Vec<AgentTeamSummary>,
     pub agent_team_index: usize,
@@ -278,6 +284,11 @@ pub struct App {
     spinner_frame: usize,
     pub poll_offline: bool,
     state_dirty_since: Option<Instant>,
+    /// L-4: OSC 9 / bell / title notification writes are best-effort IO —
+    /// `main.rs` used to swallow their errors outright. This gates a
+    /// one-shot status warning so a broken terminal doesn't spam the status
+    /// line on every subsequent message arrival.
+    notify_delivery_warned: bool,
 }
 
 impl App {
@@ -331,6 +342,7 @@ impl App {
             member_filter: None,
             search_query: None,
             member_info: None,
+            agent_identity_info: None,
             agent_teams: Vec::new(),
             agent_team_index: 0,
             agent_identity_index: 0,
@@ -346,6 +358,7 @@ impl App {
             spinner_frame: 0,
             poll_offline: false,
             state_dirty_since: None,
+            notify_delivery_warned: false,
         };
         app.reload_selected_team()?;
         app.state_dirty_since = None;
@@ -878,6 +891,45 @@ impl App {
         };
     }
 
+    /// L-4: bell/OSC 9/title notification IO used to be dropped with
+    /// `let _ = ...` in `main.rs`, so a broken terminal (e.g. no tmux
+    /// passthrough) never told the user why notifications stopped. Surface
+    /// it once — repeating it on every message arrival would just replace
+    /// one silent failure mode with a noisy one.
+    pub fn warn_notify_failure_once(&mut self) {
+        if self.notify_delivery_warned {
+            return;
+        }
+        self.notify_delivery_warned = true;
+        self.status = StatusLine {
+            text: "⚠ notification unavailable".to_owned(),
+            is_error: false,
+        };
+    }
+
+    /// L-4: `pbcopy` failing used to be swallowed inside `clipboard::yank`
+    /// (OSC 52 alone was treated as success), so a broken clipboard bridge
+    /// left the user thinking the copy worked. When `pbcopy` fails we still
+    /// keep the OSC 52 escape sequence (some terminals honor it), but also
+    /// persist the body to disk and say so, instead of claiming "yanked".
+    pub fn complete_yank_fallback(&mut self, body: &str) {
+        let path = self.paths.report_dir.join("agmsg-tui-clipboard-fallback.txt");
+        match fs::create_dir_all(&self.paths.report_dir).and_then(|()| fs::write(&path, body)) {
+            Ok(()) => {
+                self.status = StatusLine {
+                    text: format!("clipboard unavailable, message logged to {}", path.display()),
+                    is_error: false,
+                };
+            }
+            Err(error) => {
+                self.status = StatusLine {
+                    text: format!("clipboard unavailable and fallback log failed: {error}"),
+                    is_error: true,
+                };
+            }
+        }
+    }
+
     fn handle_main_key(&mut self, key: KeyEvent) -> Result<AppAction> {
         // Modal: the notification settings popup swallows everything except
         // its own nav/close keys, same shape as the MEMBER info popup below.
@@ -966,6 +1018,8 @@ impl App {
             KeyCode::Char('a') => return self.open_audit(),
             KeyCode::Char('A') => self.open_agents(),
             KeyCode::Char('x') | KeyCode::Char('X') => self.toggle_message_fold(),
+            KeyCode::Char('f') => self.toggle_fold_all(),
+            KeyCode::Char('s') => self.jump_to_sender(),
             KeyCode::Char('I') => self.toggle_member_info()?,
             KeyCode::Char('F') => self.toggle_member_filter(),
             KeyCode::Char('M') => return self.mark_member_action(),
@@ -1063,6 +1117,7 @@ impl App {
     /// identity (e.g. a human/legacy sender with no team/config.json entry).
     fn open_agents_rename_from_members(&mut self) {
         let Some(member) = self.members.get(self.selected_member).cloned() else {
+            self.status = validation_status("no member selected".to_owned());
             return;
         };
         self.screen = Screen::Agents;
@@ -1101,8 +1156,25 @@ impl App {
     }
 
     fn handle_agents_key(&mut self, key: KeyEvent) -> Result<AppAction> {
+        // M-1: agent management scripts now run off the render thread
+        // (`InFlightOperation::Agent`), same shape as Send. While one is in
+        // flight we swallow input here too — same as `handle_composer_key`
+        // does for `InFlightOperation::Send` — so a second modal can't fire
+        // a second script against the same identity/team mid-flight.
+        if self.in_flight == Some(InFlightOperation::Agent) {
+            self.update_spinner_status();
+            return Ok(AppAction::None);
+        }
         if self.agent_modal.is_some() {
             return self.handle_agent_modal_key(key);
+        }
+        // L-3: the identity info popup swallows everything except its own
+        // close keys, same shape as `member_info` on the Main screen.
+        if self.agent_identity_info.is_some() {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+                self.agent_identity_info = None;
+            }
+            return Ok(AppAction::None);
         }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('A') => {
@@ -1117,6 +1189,13 @@ impl App {
             KeyCode::Char('t') => self.agent_focus = AgentFocus::Teams,
             KeyCode::Enter if self.agent_focus == AgentFocus::Teams => {
                 self.agent_focus = AgentFocus::Identities;
+            }
+            // L-3: Enter on an Identities-focus row used to do nothing —
+            // there was no equivalent of the MEMBER pane's `I` info popup
+            // on this screen at all. Reuses the same registration + traffic
+            // lookups `toggle_member_info` already does for Main.
+            KeyCode::Enter if self.agent_focus == AgentFocus::Identities => {
+                self.toggle_agent_identity_info()?;
             }
             KeyCode::Char('j') | KeyCode::Down => self.move_agent_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_agent_cursor(-1),
@@ -1852,7 +1931,12 @@ impl App {
             KeyCode::Char('R') | KeyCode::Char('a') => {
                 return Ok(self.request_audit_refresh());
             }
-            KeyCode::Char('E') => return Ok(AppAction::ExportReport),
+            // M-2: `E` already exports to `report_dir` (default `~/tmp`);
+            // `x` was in the requirements doc as a second export trigger and
+            // was previously unbound. Aliasing it to the same action instead
+            // of adding a second export path with a different hardcoded
+            // filename avoids fragmenting "export" into two mechanisms.
+            KeyCode::Char('E') | KeyCode::Char('x') => return Ok(AppAction::ExportReport),
             KeyCode::Char('j') | KeyCode::Down => {
                 self.audit_selected =
                     (self.audit_selected + 1).min(self.audit_item_count().saturating_sub(1));
@@ -1860,6 +1944,8 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => {
                 self.audit_selected = self.audit_selected.saturating_sub(1);
             }
+            // M-2: jump to the top of the currently selected list.
+            KeyCode::Char('g') => self.audit_selected = 0,
             KeyCode::Char('D') => self.show_reset_command(),
             KeyCode::Char('M') => return self.mark_stale_action(),
             KeyCode::Enter => self.show_audit_detail(),
@@ -2178,9 +2264,14 @@ impl App {
     /// instead of two copies of the same threshold check.
     fn toggle_message_fold(&mut self) {
         let Some(message) = self.selected_message() else {
+            self.status = validation_status("no message selected".to_owned());
             return;
         };
         if message.body.chars().count() <= FOLD_CHAR_THRESHOLD {
+            self.status = StatusLine {
+                text: "message too short to fold".to_owned(),
+                is_error: false,
+            };
             return;
         }
         let team = message.team.clone();
@@ -2188,6 +2279,89 @@ impl App {
         let expanded = self.expanded_messages.entry(team).or_default();
         if !expanded.remove(&id) {
             expanded.insert(id);
+        }
+    }
+
+    /// `f`: fold or unfold every foldable message in the currently loaded
+    /// team at once, instead of toggling them one at a time with `x`/`X`.
+    /// Mirrors `toggle_message_fold`'s per-message logic but decides the
+    /// target state up front from whether *any* foldable message in the
+    /// team is still collapsed — so one `f` press always converges the
+    /// whole list to a single state rather than alternating row-by-row.
+    fn toggle_fold_all(&mut self) {
+        let Some(team) = self.selected_team_name().map(str::to_owned) else {
+            self.status = validation_status("no team selected".to_owned());
+            return;
+        };
+        let foldable_ids: Vec<i64> = self
+            .messages
+            .iter()
+            .filter(|message| message.body.chars().count() > FOLD_CHAR_THRESHOLD)
+            .map(|message| message.id)
+            .collect();
+        if foldable_ids.is_empty() {
+            self.status = StatusLine {
+                text: "no foldable messages in this team".to_owned(),
+                is_error: false,
+            };
+            return;
+        }
+        let expanded = self.expanded_messages.entry(team).or_default();
+        let any_collapsed = foldable_ids.iter().any(|id| !expanded.contains(id));
+        if any_collapsed {
+            expanded.extend(foldable_ids.iter().copied());
+            self.status = StatusLine {
+                text: format!("unfolded {} messages", foldable_ids.len()),
+                is_error: false,
+            };
+        } else {
+            for id in &foldable_ids {
+                expanded.remove(id);
+            }
+            self.status = StatusLine {
+                text: format!("folded {} messages", foldable_ids.len()),
+                is_error: false,
+            };
+        }
+    }
+
+    /// `s`: jump to the nearest other message (by index distance, forward
+    /// preferred on ties) sent by the same `from_agent` as the currently
+    /// selected message — a quick way to skim one sender's messages without
+    /// scrolling past everyone else's.
+    fn jump_to_sender(&mut self) {
+        let Some(current) = self.selected_message() else {
+            self.status = validation_status("no message selected".to_owned());
+            return;
+        };
+        let sender = current.from_agent.clone();
+        let current_index = self.selected_message;
+        let nearest = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(index, message)| *index != current_index && message.from_agent == sender)
+            .min_by_key(|(index, _)| {
+                let distance = index.abs_diff(current_index);
+                // Ties (equally near before/after) prefer forward, matching
+                // n/N's forward-biased tie-break.
+                (distance, *index < current_index)
+            })
+            .map(|(index, _)| index);
+        match nearest {
+            Some(index) => {
+                self.selected_message = index;
+                self.status = StatusLine {
+                    text: format!("jumped to {sender}"),
+                    is_error: false,
+                };
+            }
+            None => {
+                self.status = StatusLine {
+                    text: format!("no other message from {sender}"),
+                    is_error: false,
+                };
+            }
         }
     }
 
@@ -2266,9 +2440,11 @@ impl App {
             return Ok(AppAction::None);
         }
         let Some(team) = self.selected_team_name().map(str::to_owned) else {
+            self.status = validation_status("no team selected".to_owned());
             return Ok(AppAction::None);
         };
         let Some(member) = self.members.get(self.selected_member) else {
+            self.status = validation_status("no member selected".to_owned());
             return Ok(AppAction::None);
         };
         let name = member.name.clone();
@@ -2317,6 +2493,32 @@ impl App {
             sent,
             received,
             member.unread_count,
+        ));
+        Ok(())
+    }
+
+    /// L-3: `Enter` on an Identities-focus Agents-screen row. Same
+    /// open/close toggle shape as `toggle_member_info`, but the summary is
+    /// already fully populated on `AgentIdentitySummary` (it backs the
+    /// IDENTITIES list itself), so this needs no extra DB round-trip.
+    fn toggle_agent_identity_info(&mut self) -> Result<()> {
+        if self.agent_identity_info.is_some() {
+            self.agent_identity_info = None;
+            return Ok(());
+        }
+        let Some(identity) = self.selected_agent_identity().cloned() else {
+            self.status = validation_status("no identity selected".to_owned());
+            return Ok(());
+        };
+        self.agent_identity_info = Some(format!(
+            "Agent: {}\nTeam: {}\nCli-type: {}\nProject: {}\nLast seen: {}\nSent (30d): {}\nReceived (30d): {}",
+            identity.name,
+            identity.team,
+            identity.agent_type,
+            identity.project,
+            identity.last_seen_at.as_deref().unwrap_or("-"),
+            identity.sent_30d,
+            identity.received_30d,
         ));
         Ok(())
     }
@@ -2405,6 +2607,7 @@ impl App {
             return Ok(AppAction::None);
         }
         let Some(message) = self.selected_message() else {
+            self.status = validation_status("no message selected".to_owned());
             return Ok(AppAction::None);
         };
         if message.read_at.is_some() {
@@ -2432,6 +2635,7 @@ impl App {
             return Ok(AppAction::None);
         }
         let Some(team) = self.selected_team_name().map(str::to_owned) else {
+            self.status = validation_status("no team selected".to_owned());
             return Ok(AppAction::None);
         };
         let unread_count = self
@@ -2616,9 +2820,17 @@ impl App {
 
     fn cycle_search_match(&mut self, step: isize) {
         let Some(query) = self.search_query.as_deref() else {
+            self.status = StatusLine {
+                text: "no active search (press /)".to_owned(),
+                is_error: false,
+            };
             return;
         };
         if query.is_empty() {
+            self.status = StatusLine {
+                text: "no active search (press /)".to_owned(),
+                is_error: false,
+            };
             return;
         }
         let matches: Vec<usize> = self
@@ -2730,7 +2942,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        App, AppAction, BodySizeLevel, ComposerState, Focus, InFlightOperation, InputMode, Screen,
+        App, AppAction, BodySizeLevel, ComposerState, FOLD_CHAR_THRESHOLD, Focus,
+        InFlightOperation, InputMode, Screen, StatusLine,
     };
     use crate::agents::{AgentFocus, AgentModal, AgentOperation};
     use crate::config::Paths;
@@ -3805,5 +4018,259 @@ mod tests {
             restored.drafts.get("ops").map(|draft| draft.body.as_str()),
             Some("saved for ops")
         );
+    }
+
+    /// M-1: ManageAgent scripts used to `.await` directly inside
+    /// `execute_action`, freezing key input/poll/render for up to
+    /// SCRIPT_TIMEOUT. Confirming a modal must hand back an `AppAction`
+    /// synchronously (never block `handle_key` itself), and once the
+    /// caller marks the operation in flight via `start_operation`, a second
+    /// confirm attempt must be dropped instead of firing a second script —
+    /// same re-entrancy shape Send/MarkRead already have.
+    #[test]
+    fn agent_operation_start_returns_control_immediately_and_blocks_reentry() {
+        let (_temp, mut app) = fixture_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE))
+            .expect("team focus");
+        app.handle_key(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::NONE))
+            .expect("open rename team modal");
+        for character in "ops2".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE))
+                .expect("type new team name");
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .expect("confirm stage");
+        let action = app
+            .handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .expect("confirm rename team");
+        // handle_key returned the action to run synchronously — it never
+        // blocked on the script itself.
+        assert!(matches!(
+            action,
+            AppAction::ManageAgent(AgentOperation::RenameTeam { .. })
+        ));
+
+        assert!(app.start_operation(InFlightOperation::Agent));
+        let reentry = app
+            .handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
+            .expect("reentrant key while agent op in flight");
+        assert!(matches!(reentry, AppAction::None));
+        assert!(
+            app.agent_modal.is_none(),
+            "reentry must not open a second modal while the first op is running"
+        );
+        assert!(app.advance_spinner());
+        assert!(app.status.text.starts_with("running agent op... "));
+
+        app.finish_operation();
+        assert!(app.start_operation(InFlightOperation::Agent));
+    }
+
+    /// M-2: `f` used to be entirely unbound. First press folds nothing (all
+    /// foldable messages start collapsed by default), so it should unfold
+    /// everything in the team at once; pressing again re-collapses them.
+    #[test]
+    fn fold_all_toggles_every_foldable_message_in_the_team() {
+        let long_body = "x".repeat(FOLD_CHAR_THRESHOLD + 10);
+        let (_temp, mut app) = fixture_app_with_messages(&[
+            ("claude-main", "codex-worker", &long_body),
+            ("codex-worker", "claude-main", &long_body),
+            ("claude-main", "codex-worker", "short"),
+        ]);
+        let team = app.selected_team_name().unwrap().to_owned();
+        assert!(
+            !app.expanded_messages.contains_key(&team),
+            "starts collapsed"
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE))
+            .expect("fold-all unfolds first");
+        assert_eq!(app.expanded_messages.get(&team).map(|ids| ids.len()), Some(2));
+        assert!(app.status.text.starts_with("unfolded"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE))
+            .expect("fold-all collapses second");
+        assert!(
+            app.expanded_messages
+                .get(&team)
+                .is_none_or(|ids| ids.is_empty())
+        );
+        assert!(app.status.text.starts_with("folded"));
+    }
+
+    /// M-2: `s` used to be entirely unbound. It should jump the selection
+    /// to the nearest other message from the same sender as the currently
+    /// selected one.
+    #[test]
+    fn jump_to_sender_selects_nearest_message_from_same_sender() {
+        let (_temp, mut app) = fixture_app_with_messages(&[
+            ("claude-main", "codex-worker", "one"),
+            ("codex-worker", "claude-main", "two"),
+            ("claude-main", "codex-worker", "three"),
+        ]);
+        app.focus = Focus::Room;
+        app.selected_message = 0;
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+            .expect("jump to sender");
+        assert_eq!(app.selected_message, 2);
+        assert_eq!(app.status.text, "jumped to claude-main");
+    }
+
+    /// M-2: `s` with no other message from that sender must say so instead
+    /// of silently leaving the selection unchanged.
+    #[test]
+    fn jump_to_sender_without_another_match_sets_status() {
+        let (_temp, mut app) = fixture_app_with_messages(&[("claude-main", "codex-worker", "one")]);
+        app.focus = Focus::Room;
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+            .expect("jump to sender with no other match");
+        assert_eq!(app.selected_message, 0);
+        assert_eq!(app.status.text, "no other message from claude-main");
+    }
+
+    /// M-2: audit `x` (export) and `g` (jump to top) were both listed in the
+    /// requirements doc but unbound in the implementation.
+    #[test]
+    fn audit_x_exports_and_g_jumps_to_top() {
+        let (_temp, mut app) = fixture_app();
+        app.screen = Screen::Audit;
+        let export = app
+            .handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+            .expect("audit x");
+        assert!(matches!(export, AppAction::ExportReport));
+
+        app.audit_selected = 3;
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE))
+            .expect("audit g");
+        assert_eq!(app.audit_selected, 0);
+    }
+
+    /// M-4: the MEMBER pane's `R` used to silently no-op with no member
+    /// selected (e.g. an empty roster) — only the *downstream* failure
+    /// modes (team not found, identity not registered) surfaced a status.
+    #[test]
+    fn member_rename_without_selection_sets_status() {
+        let (_temp, mut app) = fixture_app_with_messages(&[]);
+        assert!(!app.members.is_empty(), "fixture roster seeds MEMBER rows");
+        // Out-of-bounds cursor stands in for "nothing selected" — the same
+        // shape a freshly-emptied roster or a stale index after a reload
+        // would produce.
+        app.selected_member = app.members.len();
+        app.focus = Focus::Members;
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE))
+            .expect("rename with no member selected");
+        assert_eq!(app.screen, Screen::Main);
+        assert!(app.status.is_error);
+        assert_eq!(app.status.text, "no member selected");
+    }
+
+    /// M-5: `n`/`N` used to no-op with no active search, giving no hint that
+    /// `/` needs to be pressed first.
+    #[test]
+    fn search_next_without_query_sets_hint() {
+        let (_temp, mut app) = fixture_app_with_messages(&[("claude-main", "codex-worker", "hi")]);
+        app.focus = Focus::Room;
+        let next = app
+            .handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
+            .expect("n without active search");
+        assert!(matches!(next, AppAction::None));
+        assert!(!app.status.is_error);
+        assert_eq!(app.status.text, "no active search (press /)");
+
+        let previous = app
+            .handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE))
+            .expect("N without active search");
+        assert!(matches!(previous, AppAction::None));
+        assert_eq!(app.status.text, "no active search (press /)");
+    }
+
+    /// L-1: `x`/`X` on a message short enough that it was never foldable
+    /// used to no-op with no explanation.
+    #[test]
+    fn fold_toggle_on_short_message_sets_status() {
+        let (_temp, mut app) = fixture_app_with_messages(&[("claude-main", "codex-worker", "short")]);
+        app.focus = Focus::Room;
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE))
+            .expect("fold toggle on short message");
+        assert!(!app.status.is_error);
+        assert_eq!(app.status.text, "message too short to fold");
+    }
+
+    /// L-1: `x`/`X` with no message selected (empty room) used to no-op.
+    #[test]
+    fn fold_toggle_without_message_sets_status() {
+        let (_temp, mut app) = fixture_app_with_messages(&[]);
+        app.focus = Focus::Room;
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+            .expect("fold toggle with no message");
+        assert!(app.status.is_error);
+        assert_eq!(app.status.text, "no message selected");
+    }
+
+    /// L-3: Enter on an Identities-focus Agents-screen row used to do
+    /// nothing at all — there was no equivalent of the MEMBER pane's `I`
+    /// info popup on this screen. It now opens/closes one, and reports a
+    /// status instead of no-op'ing when nothing is selected.
+    #[test]
+    fn identities_focus_enter_opens_and_closes_identity_info_popup() {
+        let (_temp, mut app) = fixture_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        assert_eq!(app.agent_focus, AgentFocus::Identities);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .expect("open identity info");
+        let info = app.agent_identity_info.clone().expect("info popup open");
+        assert!(info.contains("Agent: claude-main"));
+
+        // While open, other Agents-screen keys are swallowed except close.
+        app.handle_key(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::NONE))
+            .expect("swallowed while popup open");
+        assert!(app.agent_modal.is_none());
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .expect("close identity info");
+        assert!(app.agent_identity_info.is_none());
+    }
+
+    /// L-4: `pbcopy` failing used to be swallowed inside `clipboard::yank`,
+    /// so a broken clipboard bridge left the "yanked N chars" status even
+    /// though nothing actually reached the clipboard. `complete_yank_fallback`
+    /// is what `main.rs` now calls on that path — it must log the body and
+    /// say so instead of claiming success.
+    #[test]
+    fn complete_yank_fallback_logs_body_and_reports_path() {
+        let (_temp, mut app) = fixture_app();
+        app.complete_yank_fallback("fallback body");
+        assert!(!app.status.is_error);
+        assert!(app.status.text.starts_with("clipboard unavailable, message logged to"));
+        let path = app
+            .paths
+            .report_dir
+            .join("agmsg-tui-clipboard-fallback.txt");
+        assert_eq!(fs::read_to_string(path).expect("fallback file"), "fallback body");
+    }
+
+    /// L-4: bell/OSC 9/title notification IO used to be dropped outright
+    /// (`let _ = ...`) in `main.rs`. `warn_notify_failure_once` is the
+    /// method it now calls on failure — verify it fires exactly once so a
+    /// broken terminal doesn't spam the status line on every message.
+    #[test]
+    fn warn_notify_failure_once_fires_a_single_time() {
+        let (_temp, mut app) = fixture_app();
+        app.status = StatusLine {
+            text: "ready".to_owned(),
+            is_error: false,
+        };
+        app.warn_notify_failure_once();
+        assert_eq!(app.status.text, "⚠ notification unavailable");
+        app.status = StatusLine {
+            text: "something else".to_owned(),
+            is_error: false,
+        };
+        app.warn_notify_failure_once();
+        assert_eq!(app.status.text, "something else", "second warning must be muted");
     }
 }

@@ -7,11 +7,14 @@ use crossterm::style::Print;
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 
-pub fn yank(body: &str) -> Result<()> {
+/// Whether the `pbcopy` fallback (macOS-only) succeeded. OSC 52 alone
+/// used to be treated as full success even when `pbcopy` silently failed
+/// (L-4) — callers now get to tell the user the copy is degraded instead of
+/// claiming "yanked" when the clipboard never actually received it.
+pub fn yank(body: &str) -> Result<bool> {
     let sequence = format!("\x1b]52;c;{}\x07", base64_encode(body.as_bytes()));
     execute!(io::stdout(), Print(sequence)).context("OSC 52を書き込めません")?;
-    copy_with_pbcopy(body);
-    Ok(())
+    Ok(copy_with_pbcopy(body))
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -38,19 +41,26 @@ fn base64_encode(input: &[u8]) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn copy_with_pbcopy(body: &str) {
+fn copy_with_pbcopy(body: &str) -> bool {
     let mut child = match Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
         Ok(child) => child,
-        Err(_) => return,
+        Err(_) => return false,
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(body.as_bytes());
-    }
-    let _ = child.wait();
+    let write_ok = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(body.as_bytes()).is_ok(),
+        None => false,
+    };
+    let wait_ok = child.wait().is_ok_and(|status| status.success());
+    write_ok && wait_ok
 }
 
+// Non-macOS builds never attempt `pbcopy`, so there is nothing to fail —
+// OSC 52 (the caller's other write) is this platform's only mechanism, and
+// its own error already surfaces via `yank`'s `Result`.
 #[cfg(not(target_os = "macos"))]
-fn copy_with_pbcopy(_body: &str) {}
+fn copy_with_pbcopy(_body: &str) -> bool {
+    true
+}
 
 #[cfg(test)]
 mod tests {

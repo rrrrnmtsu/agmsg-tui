@@ -366,6 +366,8 @@ const HELP_LEFT: &[HelpSection] = &[
             ("g/G  Ctrl-D/U", "Filtered edges / half page"),
             ("u  [ / ]", "Next unread / previous-next team"),
             ("Enter  x/X", "Open / toggle message fold"),
+            ("f", "Fold / unfold all in team"),
+            ("s", "Jump to nearest same-sender msg"),
             ("c", "Compose message"),
             ("r / R", "Recipient-all / team-all read"),
             ("a", "Open audit dashboard"),
@@ -391,7 +393,10 @@ const HELP_RIGHT: &[HelpSection] = &[
     HelpSection {
         title: "COMPOSER",
         entries: &[
-            ("Tab / S-Tab", "Switch from / to field"),
+            // L-5: this used to say "switch from / to field", which reads
+            // as focus-moves-between-fields — it doesn't. Both keys stay on
+            // the same field and cycle which roster entry it holds.
+            ("Tab / S-Tab", "Cycle from / to value"),
             ("Arrows Home/End", "Move cursor"),
             ("Ctrl+A / E", "Cursor to start / end"),
             ("Ctrl+W", "Delete previous word"),
@@ -405,11 +410,12 @@ const HELP_RIGHT: &[HelpSection] = &[
         entries: &[
             ("h/l  ←/→", "Switch team"),
             ("j/k  ↑/↓", "Select item"),
+            ("g", "Jump to top"),
             ("R / a", "Refresh audit"),
             ("Enter", "Item detail"),
             ("D", "Show reset command"),
             ("M", "Mark stale unread"),
-            ("E", "Export report"),
+            ("E / x", "Export report"),
             ("Tab / Ctrl+A", "Back to main"),
         ],
     },
@@ -424,6 +430,7 @@ const HELP_RIGHT: &[HelpSection] = &[
             ("T", "Rename team (any focus)"),
             ("X / Del", "Reset identity (identity focus)"),
             ("L", "Leave (any focus)"),
+            ("Enter", "Identity info (identity focus)"),
         ],
     },
     HelpSection {
