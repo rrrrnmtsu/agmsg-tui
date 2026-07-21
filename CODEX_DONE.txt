@@ -1,10 +1,10 @@
-agmsg-tui Phase 9 (old Phase 8) complete on master.
+agmsg-tui Phase 11 complete on master.
 
-- S8-1 through S8-8: implemented
-- cargo test: 92 passed (6 new)
-- cargo clippy --all-targets -- -D warnings: passed
+- S11-1 through S11-4: implemented
+- cargo test: 138 passed (8 new)
+- cargo clippy -- -D warnings: passed
 - cargo build --release: warning zero
-- real DB: 5 teams / 754 messages, READ_ONLY preserved
-- async PTY smoke: 2s fake inbox kept 100ms spinner responsive
-- startup probe: 5-run average 6.104ms
+- real DB: 5 teams / 768 messages, READ_ONLY preserved and hash unchanged
+- NO_COLOR PTY: HEALTH team/agent/traffic/burst display confirmed
+- startup probe: warmup 1 + 10-run average 8.478ms
 - push: not performed

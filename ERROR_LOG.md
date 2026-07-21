@@ -1,5 +1,11 @@
 # Error log
 
+## 2026-07-21: Phase 11 検証時のsandbox / tooling制約
+
+- `cargo fmt -- --check` は今回未変更の既存ファイルにもrustfmt差分を多数検出したため、既存130 testsのコードを機械変更せず、新規`health.rs` 2ファイルだけをrustfmtした。
+- production SQLのread-only検索用`rg`は検索語中の書き込みSQL keywordをPreToolUse hookが危険commandと誤検知したため、`git diff`でproduction queryを確認した。
+- 実DB PTY確認はHEALTH描画完了後、sandboxが`~/.config/agmsg-tui/state.json.tmp`への終了時保存を拒否した。TUI機能確認は完了し、`messages.db`のmtime/size/SHA-1は前後一致した。
+
 ## 2026-07-20: Phase 9 navigation追加で80x24 helpの既存キーが範囲外
 
 - Command: `cargo test`

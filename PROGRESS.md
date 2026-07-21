@@ -1,5 +1,10 @@
 # Progress
 
+- 2026-07-21: Phase 11 S11-1〜S11-4を全実装。Health snapshot、delivery mode、bridge `ps`一括判定、7d/30d traffic・burst、HEALTH画面、help/footer/READMEを追加。
+- 2026-07-21: 138/138 tests（130→138、新規8）、clippy `-D warnings`、release build warning zero。
+- 2026-07-21: 最終release startup probeはwarmup 1回後10回平均8.478ms（hyperfine未導入のためPython `perf_counter`でwall time計測）。
+- 2026-07-21: 実DB read-only確認は5 teams / 768 messages。NO_COLOR PTYでHEALTH 5 team・orphan・stale `!`・traffic/burstを確認し、前後でDB mtime=1784532494、size=1511424、SHA-1=`68a7bcba2184267d3d31d8361f8d1cacbb308ded`が一致。実run/は読み取り走査のみ。
+
 - 2026-07-20: Phase 9（旧Phase 8）S8-1〜S8-8を全実装。send/read非同期channel、全script 10s timeout、recipient全既読表示、state.json永続化、poll指数backoff、navigation、team別fold、全DB LIKE + lazy jumpを追加。
 - 2026-07-20: 92/92 tests（86→92、新規6）、clippy `-D warnings`、release build warning zero、最終diff review `No issues found, safe to merge`。
 - 2026-07-20: 実DB 5 teams / 754 messages。release startup probe 5回平均6.104ms。
