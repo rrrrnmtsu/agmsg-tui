@@ -1,10 +1,10 @@
-agmsg-tui Phase 11 complete on master.
+agmsg-tui Phase 12 complete on master.
 
-- S11-1 through S11-4: implemented
-- cargo test: 138 passed (8 new)
-- cargo clippy -- -D warnings: passed
+- S12-1 through S12-7: implemented
+- cargo test: 155 passed (17 new)
+- cargo clippy --all-targets -- -D warnings: passed
 - cargo build --release: warning zero
-- real DB: 5 teams / 768 messages, READ_ONLY preserved and hash unchanged
-- NO_COLOR PTY: HEALTH team/agent/traffic/burst display confirmed
-- startup probe: warmup 1 + 10-run average 8.478ms
+- real DB: 774 messages loaded, 608 matched (7d), 4 preview targets
+- READ_ONLY: DB mtime/size/SHA-256 unchanged
+- startup probe: warmup 1 + 10-run average 13.686ms
 - push: not performed

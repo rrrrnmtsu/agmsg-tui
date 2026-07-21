@@ -1,5 +1,10 @@
 # Progress
 
+- 2026-07-21: Phase 12 S12-1〜S12-7を全実装。cross-team filter、bulk read/export/reset/rename、despawn、actas lock表示、preview/YES/逐次進捗/失敗分岐/cancel channelを追加。
+- 2026-07-21: 155/155 tests（138→155、新規17）、all-target clippy `-D warnings`、release build warning zero。
+- 2026-07-21: release startup probeはwarmup 1回後10回平均13.686ms（min 9.241ms / max 18.643ms）。
+- 2026-07-21: 実DB read-only bulk probeは774件load、7d 608件、preview 4 recipient。前後でmtime=1784532494、size=1511424、SHA-256=`17634f5928df6687fe6d51f33c3733cb55c7dcd5990d261e97eeafb3f009fea2`が一致。実script操作は未実行。
+
 - 2026-07-21: Phase 11 S11-1〜S11-4を全実装。Health snapshot、delivery mode、bridge `ps`一括判定、7d/30d traffic・burst、HEALTH画面、help/footer/READMEを追加。
 - 2026-07-21: 138/138 tests（130→138、新規8）、clippy `-D warnings`、release build warning zero。
 - 2026-07-21: 最終release startup probeはwarmup 1回後10回平均8.478ms（hyperfine未導入のためPython `perf_counter`でwall time計測）。

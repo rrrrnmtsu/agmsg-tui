@@ -137,3 +137,10 @@
 - Error: `failed to download ratatui v0.29.0`
 - Cause: 指定versionのregistry metadataはあるがcrate本体がローカルcacheに無く、networkも利用不可。
 - Workaround: API互換の確認と品質ゲートを完遂するため、ローカルcache済みの `ratatui 0.28.1` を使用。要件との差分として完了報告する。
+
+## 2026-07-21: Phase 12 test filter 引数ミス
+
+- Command: `cargo test` に4個の positional test-name filterを指定。
+- Error: Cargoは positional `TESTNAME` を1個だけ受け付けるため、2個目を拒否。
+- Impact: testは未実行。ファイル・DB・外部状態の変更なし。
+- Fix: 共通substringの単一filterで再実行後、full suiteを実行。
