@@ -361,6 +361,16 @@ impl App {
                 ),
                 is_error: false,
             };
+        } else if app.current_identity.is_none() {
+            // H-3: without AGMSG_IDENTITY the self-reset guard, the own-message
+            // `▏` marker, and the composer `from` default all quietly fall back
+            // to "no protection" / "roster[0]" instead of erroring — surface it
+            // once at startup rather than let each of those degrade silently.
+            app.status = StatusLine {
+                text: "⚠ AGMSG_IDENTITY unset: self-guard / own-marker / from-default disabled"
+                    .to_owned(),
+                is_error: false,
+            };
         }
         Ok(app)
     }
@@ -962,10 +972,11 @@ impl App {
             KeyCode::Char('/') => self.begin_search(),
             KeyCode::Char('n') => self.cycle_search_match(1),
             KeyCode::Char('N') => self.cycle_search_match(-1),
-            KeyCode::Char('y') if self.focus == Focus::Room => {
+            KeyCode::Char('y') => {
                 if let Some(body) = self.selected_message_body() {
                     return Ok(AppAction::Yank(body.to_owned()));
                 }
+                self.status = validation_status("no message selected".to_owned());
             }
             KeyCode::Char('?') => {
                 self.help_return_screen = Screen::Main;
@@ -1124,24 +1135,63 @@ impl App {
             KeyCode::Char('n') => {
                 self.open_spawn_modal(self.agent_team_index);
             }
-            KeyCode::Char('R') if self.agent_focus == AgentFocus::Identities => {
-                if let Some(target) = self.selected_agent_identity().cloned() {
-                    self.open_rename_modal(target);
+            // Both `R` and `T` used to guard on `agent_focus` matching their
+            // "natural" pane (Identities for R, Teams for T), silently
+            // no-op'ing from the other pane even though the target row is
+            // visibly selected there too — same silent-guard bug L had
+            // before Phase 10.5. Rename doesn't destroy anything, so both
+            // now resolve their target from whichever cursor is live
+            // instead of requiring a Tab first.
+            KeyCode::Char('R') => match self.agent_focus {
+                AgentFocus::Identities => {
+                    if let Some(target) = self.selected_agent_identity().cloned() {
+                        self.open_rename_modal(target);
+                    } else {
+                        self.status = validation_status("no identity selected".to_owned());
+                    }
                 }
-            }
-            KeyCode::Char('T') if self.agent_focus == AgentFocus::Teams => {
+                AgentFocus::Teams => {
+                    let target = self.selected_agent_team().and_then(|team| {
+                        team.identities
+                            .get(self.agent_identity_index)
+                            .or_else(|| team.identities.first())
+                            .cloned()
+                    });
+                    match target {
+                        Some(target) => self.open_rename_modal(target),
+                        None => {
+                            let team_name = self
+                                .selected_agent_team()
+                                .map(|team| team.name.clone())
+                                .unwrap_or_default();
+                            self.status = validation_status(format!(
+                                "no identities to rename in {team_name}"
+                            ));
+                        }
+                    }
+                }
+            },
+            KeyCode::Char('T') => {
                 if let Some(team) = self.selected_agent_team() {
                     self.agent_modal = Some(AgentModal::RenameTeam {
                         old: team.name.clone(),
                         input: String::new(),
                         confirming: false,
                     });
+                } else {
+                    self.status = validation_status("no team selected".to_owned());
                 }
             }
-            KeyCode::Char('X') | KeyCode::Delete
-                if self.agent_focus == AgentFocus::Identities =>
-            {
-                if let Some(target) = self.selected_agent_identity().cloned() {
+            // Reset is destructive, so unlike R/T it does not fall back to
+            // an implicit target from Teams focus — it just tells the user
+            // how to get to a selectable one, matching the audit's H-1
+            // guidance (no silent fallback for `X`).
+            KeyCode::Char('X') | KeyCode::Delete => {
+                if self.agent_focus == AgentFocus::Teams {
+                    self.status = validation_status(
+                        "X: switch to identity focus (Tab) and select a target".to_owned(),
+                    );
+                } else if let Some(target) = self.selected_agent_identity().cloned() {
                     let blocked = self.current_identity.as_deref() == Some(&target.name);
                     if blocked {
                         self.status = StatusLine {
@@ -2291,9 +2341,28 @@ impl App {
             .get(self.selected_member)
             .and_then(|member| roster.iter().position(|name| name == &member.name))
             .unwrap_or_else(|| usize::from(roster.len() > 1));
+        // M-3: this used to hardcode `from_index: 0`, so `c` silently sent as
+        // roster[0] even when AGMSG_IDENTITY named a different registered
+        // agent — a from-spoofing footgun that open_composer_for_member
+        // (the MEMBER-pane Enter path) never had. Same resolution both ways
+        // now; when it can't resolve to the current identity, say so instead
+        // of leaving the mismatch invisible.
+        let from_index = self
+            .current_identity
+            .as_deref()
+            .and_then(|identity| roster.iter().position(|name| name == identity));
+        if from_index.is_none() {
+            self.status = StatusLine {
+                text: format!(
+                    "sending as {} (AGMSG_IDENTITY not set or not in roster)",
+                    roster[0]
+                ),
+                is_error: false,
+            };
+        }
         self.composer = Some(ComposerState {
             roster,
-            from_index: 0,
+            from_index: from_index.unwrap_or(0),
             to_index,
             body: String::new(),
             cursor: 0,
@@ -3260,6 +3329,114 @@ mod tests {
         assert!(app.agent_modal.is_none());
         assert!(app.status.is_error);
         assert_eq!(app.status.text, "empty-team has no identities to leave");
+    }
+
+    /// Phase 10.6 H-1: `R` used to only fire from Identities focus (the same
+    /// silent-guard shape `L` had before Phase 10.5). Renaming isn't
+    /// destructive, so Teams focus now resolves a target too instead of
+    /// requiring a Tab first.
+    #[test]
+    fn rename_identity_from_teams_focus_opens_modal() {
+        let (_temp, mut app) = fixture_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE))
+            .expect("team focus");
+        assert_eq!(app.agent_focus, AgentFocus::Teams);
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE))
+            .expect("rename from teams focus");
+        assert!(matches!(
+            &app.agent_modal,
+            Some(AgentModal::Rename { target, .. }) if target.name == "claude-main"
+        ));
+    }
+
+    /// Phase 10.6 H-1: `T` used to only fire from Teams focus; Identities
+    /// focus now resolves the currently selected team instead of no-op'ing.
+    #[test]
+    fn rename_team_from_identity_focus_opens_modal() {
+        let (_temp, mut app) = fixture_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        assert_eq!(app.agent_focus, AgentFocus::Identities);
+        app.handle_key(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::NONE))
+            .expect("rename team from identity focus");
+        assert!(matches!(
+            &app.agent_modal,
+            Some(AgentModal::RenameTeam { old, .. }) if old == "ops"
+        ));
+    }
+
+    /// Phase 10.6 H-1: reset is destructive, so unlike R/T it deliberately
+    /// keeps *not* acting from Teams focus — but it must say why instead of
+    /// silently doing nothing.
+    #[test]
+    fn reset_from_teams_focus_sets_guidance_status() {
+        let (_temp, mut app) = fixture_app();
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE))
+            .expect("open agents");
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE))
+            .expect("team focus");
+        app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE))
+            .expect("reset from teams focus");
+        assert!(app.agent_modal.is_none());
+        assert!(app.status.is_error);
+        assert_eq!(
+            app.status.text,
+            "X: switch to identity focus (Tab) and select a target"
+        );
+    }
+
+    /// Phase 10.6 H-2: `y` used to only yank from `Focus::Room`, silently
+    /// doing nothing from Teams/Members even though a message was already
+    /// selected in the room behind them.
+    #[test]
+    fn yank_from_teams_focus_returns_yank_action() {
+        let (_temp, mut app) = fixture_app_with_messages(&[("claude-main", "codex-worker", "hi")]);
+        assert_eq!(app.focus, Focus::Teams);
+        let action = app
+            .handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .expect("yank from teams focus");
+        assert!(matches!(action, AppAction::Yank(body) if body == "hi"));
+    }
+
+    /// Phase 10.6 H-2: with no message selected (empty room), `y` must set a
+    /// status hint rather than silently doing nothing.
+    #[test]
+    fn yank_without_message_sets_status() {
+        let (_temp, mut app) = fixture_app_with_messages(&[]);
+        let action = app
+            .handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+            .expect("yank with no message");
+        assert!(matches!(action, AppAction::None));
+        assert!(app.status.is_error);
+        assert_eq!(app.status.text, "no message selected");
+    }
+
+    /// Phase 10.6 H-3: without `AGMSG_IDENTITY`, the self-reset guard, the
+    /// own-message marker, and the composer `from` default all quietly
+    /// degrade — surface that once at startup instead of leaving it
+    /// undiscoverable.
+    #[test]
+    fn startup_without_identity_sets_warning_status() {
+        let (_temp, app) = fixture_app();
+        assert!(app.current_identity.is_none());
+        assert!(app.status.text.starts_with("⚠ AGMSG_IDENTITY unset"));
+        assert!(!app.status.is_error);
+    }
+
+    /// Phase 10.6 M-3: `c` used to hardcode `from_index: 0`, so it silently
+    /// sent as roster[0] even when `AGMSG_IDENTITY` named a different
+    /// registered agent. It must resolve the same way the MEMBER-pane Enter
+    /// composer path (`open_composer_for_member`) already does.
+    #[test]
+    fn composer_c_defaults_from_to_current_identity() {
+        let (_temp, mut app) = fixture_app();
+        app.current_identity = Some("codex-worker".to_owned());
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE))
+            .expect("open composer");
+        let composer = app.composer.as_ref().expect("composer open");
+        assert_eq!(composer.from_agent(), Some("codex-worker"));
     }
 
     #[test]

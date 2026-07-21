@@ -49,7 +49,21 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         app.status.text.clone()
     };
     if narrow {
-        status_text.push_str(" [<60cols: 1-pane mode]");
+        // The H-3 startup warning (and any other message set to run past
+        // ~40 cols) used to push this suffix clean off the visible line —
+        // status.text was always short enough to coexist before, so nothing
+        // truncated it. Trim the message itself rather than let the narrow
+        // indicator disappear silently.
+        const NARROW_SUFFIX: &str = " [<60cols: 1-pane mode]";
+        let available = (layout.status.width as usize).saturating_sub(NARROW_SUFFIX.chars().count());
+        if status_text.chars().count() > available {
+            status_text = status_text
+                .chars()
+                .take(available.saturating_sub(1))
+                .collect::<String>();
+            status_text.push('…');
+        }
+        status_text.push_str(NARROW_SUFFIX);
     }
     let status_style = if app.poll_offline || app.status.is_error {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
@@ -356,7 +370,7 @@ const HELP_LEFT: &[HelpSection] = &[
             ("r / R", "Recipient-all / team-all read"),
             ("a", "Open audit dashboard"),
             ("/  n / N", "Search, next / prev match"),
-            ("y", "Yank body to clipboard"),
+            ("y", "Yank body to clipboard (any focus)"),
         ],
     },
     HelpSection {
@@ -406,9 +420,9 @@ const HELP_RIGHT: &[HelpSection] = &[
             ("j/k  g/G", "Move selection"),
             ("r", "Reload agents"),
             ("n", "New agent"),
-            ("R", "Rename identity"),
-            ("T", "Rename team"),
-            ("X / Del", "Reset identity"),
+            ("R", "Rename identity (any focus)"),
+            ("T", "Rename team (any focus)"),
+            ("X / Del", "Reset identity (identity focus)"),
             ("L", "Leave (any focus)"),
         ],
     },
@@ -427,6 +441,7 @@ const HELP_RIGHT: &[HelpSection] = &[
             ("q", "Quit agmsg-tui"),
             ("Esc", "Close popup / clear filter"),
             ("?", "Close this help"),
+            ("AGMSG_IDENTITY", "Env: own identity (marker/guard)"),
         ],
     },
 ];

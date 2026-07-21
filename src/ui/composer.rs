@@ -39,11 +39,28 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         )),
         rows[0],
     );
+    // M-3: bold the from-name so it reads at a glance instead of blending
+    // into "team : / to : ", since a misdirected send here is the one typo
+    // in this modal that actually leaves the room (unlike a wrong `to`,
+    // which just reaches the wrong person within the same team).
+    let from_name = composer.from_agent().unwrap_or("-");
+    let is_current_identity = app.current_identity.as_deref() == Some(from_name);
+    let from_note = if app.current_identity.is_none() {
+        " (AGMSG_IDENTITY not set)"
+    } else if !is_current_identity {
+        " (not your identity)"
+    } else {
+        ""
+    };
     frame.render_widget(
-        Paragraph::new(format!(
-            "from : {}  (Tab)",
-            composer.from_agent().unwrap_or("-")
-        )),
+        Paragraph::new(Line::from(vec![
+            Span::raw("from : "),
+            Span::styled(
+                from_name.to_owned(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!("  (Tab){from_note}")),
+        ])),
         rows[1],
     );
     frame.render_widget(

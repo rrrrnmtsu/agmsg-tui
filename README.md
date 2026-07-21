@@ -17,6 +17,11 @@ cargo build --release
 - audit: `~/bin/agmsg-audit` (`--audit-script` / `AGMSG_AUDIT`)
 - reports: `~/tmp` (`--report-dir` / `AGMSG_REPORT_DIR`)
 - UI state: `~/.config/agmsg-tui/state.json`（sidebar幅、last team、team別draft、通知toggle）
+- identity: `AGMSG_IDENTITY`（CLI optionなし、env変数のみ）— 未設定でも起動はできますが、以下がすべて無効化されます:
+  - Agents画面 `X`/`Del` の自分自身への reset 拒否ガード
+  - ROOM の自メッセージ `▏` マーカー
+  - `c` composer の `from` デフォルト自動選択（未設定時は roster 先頭にfallbackし、status lineに警告を表示）
+  未設定で起動すると status line に一度だけ warning が出ます。
 
 実DBの read-only 診断:
 

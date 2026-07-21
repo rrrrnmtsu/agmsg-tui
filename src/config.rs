@@ -7,7 +7,12 @@ use clap::{Parser, ValueEnum};
 use crate::palette::PaletteMode;
 
 #[derive(Debug, Parser)]
-#[command(name = "agmsg-tui", version, about = "agmsg terminal user interface")]
+#[command(
+    name = "agmsg-tui",
+    version,
+    about = "agmsg terminal user interface",
+    after_help = "ENV (not a flag):\n  AGMSG_IDENTITY  own agent identity name. Unset disables the Agents-screen\n                  self-reset guard, the own-message '▏' marker, and the\n                  composer 'from' default (falls back to roster[0])."
+)]
 pub struct Cli {
     /// messages.db のパス
     #[arg(long)]
