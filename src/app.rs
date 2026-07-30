@@ -214,6 +214,43 @@ pub enum AppAction {
     ManageAgent(AgentOperation),
 }
 
+/// `AgentModal` のキー処理1回分の結果。
+///
+/// Why not `(bool, AppAction)` のタプル: バリアントごとに分割したハンドラが
+/// 6+4本あり、tuple の第1要素が「開いたまま」か「閉じる」かを呼び出し側で
+/// 覚えておかんとあかんくなる。命名した型にして `close_with` のような
+/// コンストラクタを生やすと、各アームの意図が1行で読める。
+struct ModalOutcome {
+    keep_open: bool,
+    action: AppAction,
+}
+
+impl ModalOutcome {
+    /// modal を開いたまま次のキーを待つ。
+    fn open() -> Self {
+        Self {
+            keep_open: true,
+            action: AppAction::None,
+        }
+    }
+
+    /// modal を閉じる。副作用なし (Esc / キャンセル)。
+    fn close() -> Self {
+        Self {
+            keep_open: false,
+            action: AppAction::None,
+        }
+    }
+
+    /// modal を閉じて `action` を呼び出し側へ返す (確定操作)。
+    fn close_with(action: AppAction) -> Self {
+        Self {
+            keep_open: false,
+            action,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InFlightOperation {
     Send,
@@ -1753,275 +1790,371 @@ impl App {
         });
     }
 
+    /// `AgentModal` のキー処理をバリアント単位のハンドラへ振り分ける。
+    ///
+    /// `take()` してから各ハンドラに `&mut` を渡しとるので、ハンドラ側は
+    /// `&mut self` (status / agent_teams 参照用) と modal 内部の可変借用を
+    /// 同時に持てる。`keep_open` が真のときだけ差し戻す。
     fn handle_agent_modal_key(&mut self, key: KeyEvent) -> Result<AppAction> {
         let Some(mut modal) = self.agent_modal.take() else {
             return Ok(AppAction::None);
         };
-        let mut keep_open = true;
-        let mut action = AppAction::None;
-        match &mut modal {
-            AgentModal::Spawn(state) => match state.step {
-                SpawnStep::Team => match key.code {
-                    KeyCode::Esc => keep_open = false,
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        state.team_index = move_bounded(
-                            state.team_index,
-                            self.agent_teams.len().saturating_add(1),
-                            1,
-                        );
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        state.team_index = move_bounded(
-                            state.team_index,
-                            self.agent_teams.len().saturating_add(1),
-                            -1,
-                        );
-                    }
-                    KeyCode::Enter => {
-                        state.new_team = state.team_index == self.agent_teams.len();
-                        state.step = if state.new_team {
-                            SpawnStep::NewTeam
-                        } else {
-                            SpawnStep::CliType
-                        };
-                    }
-                    _ => {}
-                },
-                SpawnStep::NewTeam => match key.code {
-                    KeyCode::Esc => {
-                        state.step = SpawnStep::Team;
-                        state.new_team = false;
-                    }
-                    KeyCode::Backspace => {
-                        state.team_input.pop();
-                    }
-                    KeyCode::Enter => match validate_team_name(&state.team_input) {
-                        Ok(()) => state.step = SpawnStep::CliType,
-                        Err(error) => self.status = validation_status(error),
-                    },
-                    KeyCode::Char(character) if plain_text_key(key) => {
-                        state.team_input.push(character);
-                    }
-                    _ => {}
-                },
-                SpawnStep::CliType => match key.code {
-                    KeyCode::Esc => {
-                        state.step = if state.new_team {
-                            SpawnStep::NewTeam
-                        } else {
-                            SpawnStep::Team
-                        };
-                    }
-                    KeyCode::Char('j') | KeyCode::Right | KeyCode::Down => {
-                        state.type_index = (state.type_index + 1) % CLI_TYPES.len();
-                    }
-                    KeyCode::Char('k') | KeyCode::Left | KeyCode::Up => {
-                        state.type_index = if state.type_index == 0 {
-                            CLI_TYPES.len() - 1
-                        } else {
-                            state.type_index - 1
-                        };
-                    }
-                    KeyCode::Enter => state.step = SpawnStep::Name,
-                    _ => {}
-                },
-                SpawnStep::Name => match key.code {
-                    KeyCode::Esc => state.step = SpawnStep::CliType,
-                    KeyCode::Backspace => {
-                        state.name.pop();
-                    }
-                    KeyCode::Enter => {
-                        let agent_type = state.agent_type();
-                        match validate_agent_name(&state.name, agent_type) {
-                            Err(error) => self.status = validation_status(error),
-                            Ok(()) => {
-                                let team = if state.new_team {
-                                    state.team_input.clone()
-                                } else {
-                                    self.agent_teams
-                                        .get(state.team_index)
-                                        .map(|team| team.name.clone())
-                                        .unwrap_or_default()
-                                };
-                                let exists = self.agent_teams.iter().any(|team| {
-                                    team.identities.iter().any(|row| row.name == state.name)
-                                });
-                                if exists && !state.new_team {
-                                    self.status = validation_status(
-                                        "existing agent can only join a new team".to_owned(),
-                                    );
-                                } else if exists {
-                                    let project = env::current_dir()
-                                        .context("cwdを取得できません")?
-                                        .to_string_lossy()
-                                        .into_owned();
-                                    action = AppAction::ManageAgent(AgentOperation::Join {
-                                        team,
-                                        agent: state.name.clone(),
-                                        agent_type: agent_type.to_owned(),
-                                        project,
-                                    });
-                                    keep_open = false;
-                                } else {
-                                    action = AppAction::ManageAgent(AgentOperation::Spawn {
-                                        team,
-                                        agent_type: agent_type.to_owned(),
-                                        name: state.name.clone(),
-                                    });
-                                    keep_open = false;
-                                }
-                            }
-                        }
-                    }
-                    KeyCode::Char(character) if plain_text_key(key) => state.name.push(character),
-                    _ => {}
-                },
-            },
+        let outcome = match &mut modal {
+            AgentModal::Spawn(state) => self.handle_spawn_modal_key(key, state)?,
             AgentModal::Rename {
                 target,
                 input,
                 confirming,
                 self_rename,
-            } => {
-                if *confirming {
-                    match key.code {
-                        KeyCode::Char('y') | KeyCode::Char('Y') => {
-                            action = AppAction::ManageAgent(AgentOperation::Rename {
-                                team: target.team.clone(),
-                                old: target.name.clone(),
-                                new: input.clone(),
-                                self_rename: *self_rename,
-                            });
-                            keep_open = false;
-                        }
-                        KeyCode::Char('n') | KeyCode::Char('N') => *confirming = false,
-                        KeyCode::Esc => keep_open = false,
-                        _ => {}
-                    }
-                } else {
-                    match key.code {
-                        KeyCode::Esc => keep_open = false,
-                        KeyCode::Backspace => {
-                            input.pop();
-                        }
-                        KeyCode::Enter => match validate_agent_name(input, &target.agent_type) {
-                            Ok(()) => *confirming = true,
-                            Err(error) => self.status = validation_status(error),
-                        },
-                        KeyCode::Char(character) if plain_text_key(key) => input.push(character),
-                        _ => {}
-                    }
-                }
-            }
+            } => self.handle_rename_modal_key(key, target, input, confirming, *self_rename),
             AgentModal::RenameTeam {
                 old,
                 input,
                 confirming,
-            } => {
-                if *confirming {
-                    match key.code {
-                        KeyCode::Char('y') | KeyCode::Char('Y') => {
-                            action = AppAction::ManageAgent(AgentOperation::RenameTeam {
-                                old: old.clone(),
-                                new: input.clone(),
-                            });
-                            keep_open = false;
-                        }
-                        KeyCode::Char('n') | KeyCode::Char('N') => *confirming = false,
-                        KeyCode::Esc => keep_open = false,
-                        _ => {}
-                    }
-                } else {
-                    match key.code {
-                        KeyCode::Esc => keep_open = false,
-                        KeyCode::Backspace => {
-                            input.pop();
-                        }
-                        KeyCode::Enter => match validate_team_name(input) {
-                            Ok(()) => *confirming = true,
-                            Err(error) => self.status = validation_status(error),
-                        },
-                        KeyCode::Char(character) if plain_text_key(key) => input.push(character),
-                        _ => {}
-                    }
-                }
-            }
+            } => self.handle_rename_team_modal_key(key, old, input, confirming),
             AgentModal::Reset {
                 target,
                 confirm,
                 blocked,
-            } => {
-                if *blocked {
-                    if key.code == KeyCode::Esc {
-                        keep_open = false;
-                    }
-                } else {
-                    match key.code {
-                        KeyCode::Esc => keep_open = false,
-                        KeyCode::Backspace => {
-                            confirm.pop();
-                        }
-                        KeyCode::Enter if confirm == "YES" => {
-                            action = AppAction::ManageAgent(AgentOperation::Reset {
-                                project: target.project.clone(),
-                                agent_type: target.agent_type.clone(),
-                                agent: target.name.clone(),
-                            });
-                            keep_open = false;
-                        }
-                        KeyCode::Enter => {
-                            self.status = validation_status("type YES exactly".to_owned());
-                        }
-                        KeyCode::Char(character) if plain_text_key(key) => confirm.push(character),
-                        _ => {}
-                    }
-                }
-            }
+            } => self.handle_reset_modal_key(key, target, confirm, *blocked),
             AgentModal::Leave {
                 team,
                 agent,
                 confirm,
-            } => match key.code {
-                KeyCode::Esc => keep_open = false,
-                KeyCode::Backspace => {
-                    confirm.pop();
-                }
-                KeyCode::Enter if confirm == "YES" => {
-                    action = AppAction::ManageAgent(AgentOperation::Leave {
-                        team: team.clone(),
-                        agent: agent.clone(),
-                    });
-                    keep_open = false;
-                }
-                KeyCode::Enter => {
-                    self.status = validation_status("type YES exactly".to_owned());
-                }
-                KeyCode::Char(character) if plain_text_key(key) => confirm.push(character),
-                _ => {}
-            },
+            } => self.handle_leave_modal_key(key, team, agent, confirm),
             AgentModal::JoinForce {
                 team,
                 agent,
                 agent_type,
                 project,
-            } => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    action = AppAction::ManageAgent(AgentOperation::JoinForce {
-                        team: team.clone(),
-                        agent: agent.clone(),
-                        agent_type: agent_type.clone(),
-                        project: project.clone(),
-                    });
-                    keep_open = false;
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => keep_open = false,
-                _ => {}
-            },
-        }
-        if keep_open {
+            } => Self::handle_join_force_modal_key(key, team, agent, agent_type, project),
+        };
+        if outcome.keep_open {
             self.agent_modal = Some(modal);
         }
-        Ok(action)
+        Ok(outcome.action)
+    }
+
+    /// Spawn ウィザードを現在のステップへ振り分ける。
+    fn handle_spawn_modal_key(
+        &mut self,
+        key: KeyEvent,
+        state: &mut SpawnModalState,
+    ) -> Result<ModalOutcome> {
+        match state.step {
+            SpawnStep::Team => Ok(self.handle_spawn_team_step(key, state)),
+            SpawnStep::NewTeam => Ok(self.handle_spawn_new_team_step(key, state)),
+            SpawnStep::CliType => Ok(Self::handle_spawn_cli_type_step(key, state)),
+            SpawnStep::Name => self.handle_spawn_name_step(key, state),
+        }
+    }
+
+    /// 既存チーム選択。末尾の1件分は「新規チーム」の枠として数える。
+    fn handle_spawn_team_step(&mut self, key: KeyEvent, state: &mut SpawnModalState) -> ModalOutcome {
+        let rows = self.agent_teams.len().saturating_add(1);
+        match key.code {
+            KeyCode::Esc => return ModalOutcome::close(),
+            KeyCode::Char('j') | KeyCode::Down => {
+                state.team_index = move_bounded(state.team_index, rows, 1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                state.team_index = move_bounded(state.team_index, rows, -1);
+            }
+            KeyCode::Enter => {
+                state.new_team = state.team_index == self.agent_teams.len();
+                state.step = if state.new_team {
+                    SpawnStep::NewTeam
+                } else {
+                    SpawnStep::CliType
+                };
+            }
+            _ => {}
+        }
+        ModalOutcome::open()
+    }
+
+    /// 新規チーム名の入力。
+    fn handle_spawn_new_team_step(
+        &mut self,
+        key: KeyEvent,
+        state: &mut SpawnModalState,
+    ) -> ModalOutcome {
+        match key.code {
+            KeyCode::Esc => {
+                state.step = SpawnStep::Team;
+                state.new_team = false;
+            }
+            KeyCode::Backspace => {
+                state.team_input.pop();
+            }
+            KeyCode::Enter => match validate_team_name(&state.team_input) {
+                Ok(()) => state.step = SpawnStep::CliType,
+                Err(error) => self.status = validation_status(error),
+            },
+            KeyCode::Char(character) if plain_text_key(key) => {
+                state.team_input.push(character);
+            }
+            _ => {}
+        }
+        ModalOutcome::open()
+    }
+
+    /// CLI 種別の選択。`new_team` かどうかで Esc の戻り先が変わる。
+    fn handle_spawn_cli_type_step(key: KeyEvent, state: &mut SpawnModalState) -> ModalOutcome {
+        match key.code {
+            KeyCode::Esc => {
+                state.step = if state.new_team {
+                    SpawnStep::NewTeam
+                } else {
+                    SpawnStep::Team
+                };
+            }
+            KeyCode::Char('j') | KeyCode::Right | KeyCode::Down => {
+                state.type_index = (state.type_index + 1) % CLI_TYPES.len();
+            }
+            KeyCode::Char('k') | KeyCode::Left | KeyCode::Up => {
+                state.type_index = if state.type_index == 0 {
+                    CLI_TYPES.len() - 1
+                } else {
+                    state.type_index - 1
+                };
+            }
+            KeyCode::Enter => state.step = SpawnStep::Name,
+            _ => {}
+        }
+        ModalOutcome::open()
+    }
+
+    /// エージェント名の入力と確定。既存名は新規チームへの Join のみ許す。
+    fn handle_spawn_name_step(
+        &mut self,
+        key: KeyEvent,
+        state: &mut SpawnModalState,
+    ) -> Result<ModalOutcome> {
+        match key.code {
+            KeyCode::Esc => state.step = SpawnStep::CliType,
+            KeyCode::Backspace => {
+                state.name.pop();
+            }
+            KeyCode::Enter => return self.confirm_spawn_name(state),
+            KeyCode::Char(character) if plain_text_key(key) => state.name.push(character),
+            _ => {}
+        }
+        Ok(ModalOutcome::open())
+    }
+
+    /// Spawn / Join のどちらを発行するかを決める。
+    fn confirm_spawn_name(&mut self, state: &mut SpawnModalState) -> Result<ModalOutcome> {
+        let agent_type = state.agent_type();
+        if let Err(error) = validate_agent_name(&state.name, agent_type) {
+            self.status = validation_status(error);
+            return Ok(ModalOutcome::open());
+        }
+        let team = if state.new_team {
+            state.team_input.clone()
+        } else {
+            self.agent_teams
+                .get(state.team_index)
+                .map(|team| team.name.clone())
+                .unwrap_or_default()
+        };
+        let exists = self
+            .agent_teams
+            .iter()
+            .any(|team| team.identities.iter().any(|row| row.name == state.name));
+        if exists && !state.new_team {
+            self.status =
+                validation_status("existing agent can only join a new team".to_owned());
+            return Ok(ModalOutcome::open());
+        }
+        if exists {
+            let project = env::current_dir()
+                .context("cwdを取得できません")?
+                .to_string_lossy()
+                .into_owned();
+            return Ok(ModalOutcome::close_with(AppAction::ManageAgent(
+                AgentOperation::Join {
+                    team,
+                    agent: state.name.clone(),
+                    agent_type: agent_type.to_owned(),
+                    project,
+                },
+            )));
+        }
+        Ok(ModalOutcome::close_with(AppAction::ManageAgent(
+            AgentOperation::Spawn {
+                team,
+                agent_type: agent_type.to_owned(),
+                name: state.name.clone(),
+            },
+        )))
+    }
+
+    /// エージェント改名。入力 → y/n 確認の2段。
+    fn handle_rename_modal_key(
+        &mut self,
+        key: KeyEvent,
+        target: &AgentIdentitySummary,
+        input: &mut String,
+        confirming: &mut bool,
+        self_rename: bool,
+    ) -> ModalOutcome {
+        if *confirming {
+            return match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    ModalOutcome::close_with(AppAction::ManageAgent(AgentOperation::Rename {
+                        team: target.team.clone(),
+                        old: target.name.clone(),
+                        new: input.clone(),
+                        self_rename,
+                    }))
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    *confirming = false;
+                    ModalOutcome::open()
+                }
+                KeyCode::Esc => ModalOutcome::close(),
+                _ => ModalOutcome::open(),
+            };
+        }
+        match key.code {
+            KeyCode::Esc => return ModalOutcome::close(),
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Enter => match validate_agent_name(input, &target.agent_type) {
+                Ok(()) => *confirming = true,
+                Err(error) => self.status = validation_status(error),
+            },
+            KeyCode::Char(character) if plain_text_key(key) => input.push(character),
+            _ => {}
+        }
+        ModalOutcome::open()
+    }
+
+    /// チーム改名。入力 → y/n 確認の2段。
+    fn handle_rename_team_modal_key(
+        &mut self,
+        key: KeyEvent,
+        old: &str,
+        input: &mut String,
+        confirming: &mut bool,
+    ) -> ModalOutcome {
+        if *confirming {
+            return match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    ModalOutcome::close_with(AppAction::ManageAgent(AgentOperation::RenameTeam {
+                        old: old.to_owned(),
+                        new: input.clone(),
+                    }))
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    *confirming = false;
+                    ModalOutcome::open()
+                }
+                KeyCode::Esc => ModalOutcome::close(),
+                _ => ModalOutcome::open(),
+            };
+        }
+        match key.code {
+            KeyCode::Esc => return ModalOutcome::close(),
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Enter => match validate_team_name(input) {
+                Ok(()) => *confirming = true,
+                Err(error) => self.status = validation_status(error),
+            },
+            KeyCode::Char(character) if plain_text_key(key) => input.push(character),
+            _ => {}
+        }
+        ModalOutcome::open()
+    }
+
+    /// リセット。`blocked` のときは Esc しか受け付けん。
+    fn handle_reset_modal_key(
+        &mut self,
+        key: KeyEvent,
+        target: &AgentIdentitySummary,
+        confirm: &mut String,
+        blocked: bool,
+    ) -> ModalOutcome {
+        if blocked {
+            return if key.code == KeyCode::Esc {
+                ModalOutcome::close()
+            } else {
+                ModalOutcome::open()
+            };
+        }
+        match key.code {
+            KeyCode::Esc => return ModalOutcome::close(),
+            KeyCode::Backspace => {
+                confirm.pop();
+            }
+            KeyCode::Enter if confirm == "YES" => {
+                return ModalOutcome::close_with(AppAction::ManageAgent(AgentOperation::Reset {
+                    project: target.project.clone(),
+                    agent_type: target.agent_type.clone(),
+                    agent: target.name.clone(),
+                }));
+            }
+            KeyCode::Enter => {
+                self.status = validation_status("type YES exactly".to_owned());
+            }
+            KeyCode::Char(character) if plain_text_key(key) => confirm.push(character),
+            _ => {}
+        }
+        ModalOutcome::open()
+    }
+
+    /// 離脱。`YES` の完全一致だけを確定とみなす。
+    fn handle_leave_modal_key(
+        &mut self,
+        key: KeyEvent,
+        team: &str,
+        agent: &str,
+        confirm: &mut String,
+    ) -> ModalOutcome {
+        match key.code {
+            KeyCode::Esc => return ModalOutcome::close(),
+            KeyCode::Backspace => {
+                confirm.pop();
+            }
+            KeyCode::Enter if confirm == "YES" => {
+                return ModalOutcome::close_with(AppAction::ManageAgent(AgentOperation::Leave {
+                    team: team.to_owned(),
+                    agent: agent.to_owned(),
+                }));
+            }
+            KeyCode::Enter => {
+                self.status = validation_status("type YES exactly".to_owned());
+            }
+            KeyCode::Char(character) if plain_text_key(key) => confirm.push(character),
+            _ => {}
+        }
+        ModalOutcome::open()
+    }
+
+    /// 強制 Join の y/n 確認。status を触らんので `&mut self` 不要。
+    fn handle_join_force_modal_key(
+        key: KeyEvent,
+        team: &str,
+        agent: &str,
+        agent_type: &str,
+        project: &str,
+    ) -> ModalOutcome {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                ModalOutcome::close_with(AppAction::ManageAgent(AgentOperation::JoinForce {
+                    team: team.to_owned(),
+                    agent: agent.to_owned(),
+                    agent_type: agent_type.to_owned(),
+                    project: project.to_owned(),
+                }))
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => ModalOutcome::close(),
+            _ => ModalOutcome::open(),
+        }
     }
 
     pub fn complete_agent_operation(
