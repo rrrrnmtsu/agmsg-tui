@@ -133,6 +133,42 @@ fn render_pane(frame: &mut Frame<'_>, app: &App, pane: &PaneView<'_>, area: Rect
     render_room(frame, pane, layout.room);
 }
 
+/// Keep the mode indicator visible even when a CJK message occupies two
+/// columns per character. Drop the label on tiny terminals to preserve alerts.
+fn narrow_status(message: &str, width: usize) -> String {
+    use crate::width::display_width;
+    const FULL: &str = " [<60cols: 1-pane mode]";
+    const SHORT: &str = " [1-pane]";
+    let suffix = if width > display_width(FULL) {
+        FULL
+    } else if width > display_width(SHORT) {
+        SHORT
+    } else {
+        ""
+    };
+    let available = width - display_width(suffix);
+    if display_width(message) <= available {
+        return format!("{message}{suffix}");
+    }
+    if available == 0 {
+        return suffix.to_owned();
+    }
+    let mut remaining = available - 1;
+    let mut result = String::new();
+    let span = Span::raw(message);
+    for grapheme in span.styled_graphemes(Style::default()) {
+        let cells = display_width(grapheme.symbol);
+        if cells > remaining {
+            break;
+        }
+        result.push_str(grapheme.symbol);
+        remaining -= cells;
+    }
+    result.push('…');
+    result.push_str(suffix);
+    result
+}
+
 fn render_status_line(frame: &mut Frame<'_>, app: &App, area: Rect, narrow: bool) {
     let status_area = Rect::new(area.x, area.y + area.height.saturating_sub(1), area.width, 1);
     // The burst banner outranks the regular status line for its 3s window —
@@ -155,21 +191,7 @@ fn render_status_line(frame: &mut Frame<'_>, app: &App, area: Rect, narrow: bool
         app.status.text.clone()
     };
     if narrow {
-        // The H-3 startup warning (and any other message set to run past
-        // ~40 cols) used to push this suffix clean off the visible line —
-        // status.text was always short enough to coexist before, so nothing
-        // truncated it. Trim the message itself rather than let the narrow
-        // indicator disappear silently.
-        const NARROW_SUFFIX: &str = " [<60cols: 1-pane mode]";
-        let available = (status_area.width as usize).saturating_sub(NARROW_SUFFIX.chars().count());
-        if status_text.chars().count() > available {
-            status_text = status_text
-                .chars()
-                .take(available.saturating_sub(1))
-                .collect::<String>();
-            status_text.push('…');
-        }
-        status_text.push_str(NARROW_SUFFIX);
+        status_text = narrow_status(&status_text, usize::from(status_area.width));
     }
     let status_style = if app.poll_offline || app.status.is_error {
         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
@@ -752,4 +774,31 @@ pub(super) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect 
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vertical[1])[1]
+}
+
+#[cfg(test)]
+mod narrow_status_tests {
+    use super::narrow_status;
+    use crate::width::display_width;
+
+    #[test]
+    fn japanese_alerts_leave_space_for_the_mode_indicator() {
+        let alert = "接続が切断されたため再接続を試みています";
+        for width in 0..60 {
+            let text = narrow_status(alert, width);
+            assert!(display_width(&text) <= width, "{width}: {text}");
+            if width >= 24 {
+                assert!(text.ends_with(" [<60cols: 1-pane mode]"));
+            }
+        }
+        assert!(narrow_status(alert, 18).ends_with("… [1-pane]"));
+    }
+
+    #[test]
+    fn leaves_graphemes_intact_and_short_labels_unchanged() {
+        let suffix = " [<60cols: 1-pane mode]";
+        let text = narrow_status("e\u{301}abc", display_width(suffix) + 2);
+        assert_eq!(text, format!("e\u{301}…{suffix}"));
+        assert_eq!(narrow_status("ready", 40), format!("ready{suffix}"));
+    }
 }
